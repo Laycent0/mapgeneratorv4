@@ -40,6 +40,7 @@ const state = {
   exploded: false,
   showA1Bed: false,
   sliceZ: SLICE_MAX_MM,
+  nfcSlicePreviewZ: null,
   activeCameraView: 'iso',
   isSyncingMapCenter: false,
   mobileTab: 'map',
@@ -103,6 +104,8 @@ const el = {
 
   inpNfcEnabled: document.getElementById('inp-nfc-enabled'),
   nfcControls: document.getElementById('nfc-controls'),
+  nfcPauseBadge: document.getElementById('nfc-pause-badge'),
+  nfcIconRow: document.getElementById('nfc-icon-row'),
   inpNfcIcon: document.getElementById('inp-nfc-icon'),
   nfcHint: document.getElementById('nfc-hint'),
   btnNfcInspect: document.getElementById('btn-nfc-inspect'),
@@ -935,7 +938,7 @@ function isNfcGhostObject(obj) {
 }
 
 function applyExplodedState() {
-  const nfcPlace = getSelectedValue('nfc_placement', 'front');
+  const nfcPlace = getSelectedValue('nfc_placement', 'under_heart');
   modelRoot.traverse((obj) => {
     if (!obj.isMesh) return;
     if (obj.userData.origZ === undefined) {
@@ -952,11 +955,23 @@ function applyExplodedState() {
     } else if (matchesPartPrefix(obj, 'Frame_NFC_Plate') || matchesPartPrefix(obj, 'Frame_NFC_Text')) {
       obj.position.z = obj.userData.origZ + 34;
     } else if (isNfcGhostObject(obj)) {
-      obj.position.z = nfcPlace === 'front' ? obj.userData.origZ + 18 : obj.userData.origZ - 39;
+      if (nfcPlace === 'under_heart') {
+        obj.position.z = obj.userData.origZ - 26;
+      } else if (nfcPlace === 'front') {
+        obj.position.z = obj.userData.origZ + 18;
+      } else {
+        obj.position.z = obj.userData.origZ - 39;
+      }
     } else {
       obj.position.z = obj.userData.origZ;
     }
   });
+}
+
+function resetLayerSlice() {
+  state.sliceZ = SLICE_MAX_MM;
+  if (el.inpLayerSlice) el.inpLayerSlice.value = String(SLICE_MAX_MM);
+  applyLayerSlice();
 }
 
 function applyLayerSlice() {
@@ -1173,7 +1188,7 @@ function buildPayload() {
     top_text: el.inpTopText.value,
     bottom_text: el.inpBottomText.value,
     nfc_enabled: Boolean(el.inpNfcEnabled && el.inpNfcEnabled.checked),
-    nfc_placement: getSelectedValue('nfc_placement', 'front'),
+    nfc_placement: getSelectedValue('nfc_placement', 'under_heart'),
     nfc_diameter_mm: Number(getSelectedValue('nfc_diameter', '25')),
     nfc_icon_mark: Boolean(el.inpNfcIcon ? el.inpNfcIcon.checked : true),
   };
@@ -1231,6 +1246,11 @@ async function generatePreview() {
     const data = await resp.json();
     state.lastJobId = data.job_id;
     const st = data.stats || {};
+
+    state.nfcSlicePreviewZ = Number.isFinite(st.nfc_slice_preview_z_mm) ? st.nfc_slice_preview_z_mm : null;
+    if (st.nfc_pause_layer != null && st.nfc_pause_z_mm != null && el.nfcPauseBadge) {
+      el.nfcPauseBadge.textContent = `Пауза в Bambu Studio: перед слоем ${st.nfc_pause_layer} (Z = ${Number(st.nfc_pause_z_mm).toFixed(2)} мм) на 02_Карта.3mf`;
+    }
 
     el.stDims.textContent = `${st.frame_outer_width_mm}×${st.frame_outer_height_mm}×${st.frame_depth_mm} мм`;
 
@@ -1626,12 +1646,24 @@ if (el.swatchesMarker) {
 function syncNfcUI() {
   if (!el.nfcControls || !el.inpNfcEnabled) return;
   el.nfcControls.classList.toggle('hidden', !el.inpNfcEnabled.checked);
-  const placement = getSelectedValue('nfc_placement', 'front');
+  const placement = getSelectedValue('nfc_placement', 'under_heart');
+  if (el.nfcPauseBadge) {
+    el.nfcPauseBadge.classList.toggle('hidden', placement !== 'under_heart');
+  }
+  if (el.nfcIconRow) {
+    el.nfcIconRow.classList.toggle('hidden', placement === 'under_heart');
+  }
   if (el.nfcHint) {
-    el.nfcHint.textContent =
-      placement === 'back'
-        ? 'Скрытый карман изнутри задней крышки (0.6 мм) — размеры рамки не меняются, считывание сзади.'
-        : 'Карман спереди под плашкой с текстом (0.8 мм) — мгновенное считывание со стороны сердца, без поддержек.';
+    if (placement === 'under_heart') {
+      el.nfcHint.textContent =
+        'Полость между слоями карты прямо под сердечком — рамка не меняется, сканируется спереди.';
+    } else if (placement === 'front') {
+      el.nfcHint.textContent =
+        'Карман спереди под плашкой с текстом (0.8 мм) — без паузы печати, считывание спереди.';
+    } else {
+      el.nfcHint.textContent =
+        'Скрытый карман изнутри задней крышки (0.6 мм) — без паузы печати, считывание сзади.';
+    }
   }
 }
 
@@ -1640,9 +1672,12 @@ el.inpBackplate.addEventListener('change', () => {
     !el.inpBackplate.checked &&
     el.inpNfcEnabled &&
     el.inpNfcEnabled.checked &&
-    getSelectedValue('nfc_placement', 'front') === 'back'
+    getSelectedValue('nfc_placement', 'under_heart') === 'back'
   ) {
     el.inpNfcEnabled.checked = false;
+    if (state.sliceZ < SLICE_MAX_MM - 0.05) {
+      resetLayerSlice();
+    }
     syncNfcUI();
   }
   generatePreview();
@@ -1651,8 +1686,12 @@ el.inpBackplate.addEventListener('change', () => {
 if (el.inpNfcEnabled) {
   el.inpNfcEnabled.addEventListener('change', () => {
     syncNfcUI();
-    if (el.inpNfcEnabled.checked) {
-      const placement = getSelectedValue('nfc_placement', 'front');
+    if (!el.inpNfcEnabled.checked) {
+      if (state.sliceZ < SLICE_MAX_MM - 0.05) {
+        resetLayerSlice();
+      }
+    } else {
+      const placement = getSelectedValue('nfc_placement', 'under_heart');
       if (placement === 'back' && el.inpBackplate && !el.inpBackplate.checked) {
         el.inpBackplate.checked = true;
       }
@@ -1666,8 +1705,11 @@ if (el.inpNfcEnabled) {
 }
 
 wireSegmentedGroup('nfc-placement-group', (val) => {
-  const placement = val || getSelectedValue('nfc_placement', 'front');
+  const placement = val || getSelectedValue('nfc_placement', 'under_heart');
   syncNfcUI();
+  if (state.sliceZ < SLICE_MAX_MM - 0.05) {
+    resetLayerSlice();
+  }
   if (
     placement === 'back' &&
     el.inpNfcEnabled &&
@@ -1699,12 +1741,25 @@ if (el.btnNfcInspect) {
     if (isMobileViewport()) {
       setMobileTab('viewer');
     }
-    state.exploded = true;
-    if (el.btnCamExplode) el.btnCamExplode.classList.add('active');
-    applyExplodedState();
-    const placement = getSelectedValue('nfc_placement', 'front');
-    state.userOrbited = false;
-    applyCameraPreset(placement === 'back' ? 'back' : 'iso');
+    const placement = getSelectedValue('nfc_placement', 'under_heart');
+    if (placement === 'under_heart') {
+      state.exploded = false;
+      if (el.btnCamExplode) el.btnCamExplode.classList.remove('active');
+      applyExplodedState();
+      state.userOrbited = false;
+      applyCameraPreset('iso');
+      const targetZ = state.nfcSlicePreviewZ || 7.15;
+      state.sliceZ = targetZ;
+      if (el.inpLayerSlice) el.inpLayerSlice.value = String(targetZ);
+      applyLayerSlice();
+    } else {
+      resetLayerSlice();
+      state.exploded = true;
+      if (el.btnCamExplode) el.btnCamExplode.classList.add('active');
+      applyExplodedState();
+      state.userOrbited = false;
+      applyCameraPreset(placement === 'back' ? 'back' : 'iso');
+    }
   });
 }
 
@@ -1868,9 +1923,7 @@ el.inpLayerSlice.addEventListener('input', () => {
 });
 
 el.btnSliceReset.addEventListener('click', () => {
-  state.sliceZ = SLICE_MAX_MM;
-  el.inpLayerSlice.value = String(SLICE_MAX_MM);
-  applyLayerSlice();
+  resetLayerSlice();
 });
 
 // ---------------------------------------------------------------------------
@@ -1959,8 +2012,15 @@ function applyUrlParams() {
   }
 
   const rawNfcSide = (params.get('nfc_side') || '').trim().toLowerCase();
-  const nfcPlacement = rawNfcSide === 'back' || rawNfcSide === 'rear' ? 'back' : 'front';
-  if (rawNfcSide === 'back' || rawNfcSide === 'rear' || rawNfcSide === 'front') {
+  let nfcPlacement = 'under_heart';
+  if (rawNfcSide === 'back' || rawNfcSide === 'rear') {
+    nfcPlacement = 'back';
+  } else if (rawNfcSide === 'front' || rawNfcSide === 'podium') {
+    nfcPlacement = 'front';
+  } else if (rawNfcSide === 'under_heart' || rawNfcSide === 'heart') {
+    nfcPlacement = 'under_heart';
+  }
+  if (rawNfcSide) {
     setRadioValue('nfc-placement-group', 'nfc_placement', nfcPlacement);
   }
 

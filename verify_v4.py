@@ -40,9 +40,14 @@ from app.mesh_builder import (
     NFC_COLLAR_WALL_MM,
     NFC_FRONT_PLATE_THICK_MM,
     NFC_FRONT_RABBET_Z0_MM,
+    NFC_UNDER_HEART_CAVITY_TOP_Z_MM,
+    NFC_UNDER_HEART_FLOOR_Z_MM,
+    NFC_UNDER_HEART_PAUSE_LAYER,
+    NFC_UNDER_HEART_POCKET_STOP_Z_MM,
     NFC_XY_CLEARANCE_MM,
     TEXT_HEIGHT_MM,
     _backplate_width_mm,
+    _rounded_rect,
     build_all_meshes,
 )
 from app.models import (
@@ -672,8 +677,9 @@ def _check_all_in_one_bed_non_overlap(bundle, label: str) -> None:
 
 def check_8_nfc_pocket_watertight_and_clearances() -> str:
     loc = LOCATIONS["spb"]
+    gorky = LOCATIONS["gorky_park"]
 
-    # 1. Default placement is FRONT; validator only forces include_backplate in BACK mode
+    # 1. Default placement is UNDER_HEART; validator ONLY forces include_backplate in BACK mode
     req_default = GenerateRequest(
         center_lat=loc["center_lat"],
         center_lon=loc["center_lon"],
@@ -681,10 +687,22 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
         nfc_enabled=True,
         include_backplate=False,
     )
-    assert req_default.nfc_placement == NfcPlacement.FRONT, (
-        f"Expected default nfc_placement=FRONT, got {req_default.nfc_placement}"
+    assert req_default.nfc_placement == NfcPlacement.UNDER_HEART, (
+        f"Expected default nfc_placement=UNDER_HEART, got {req_default.nfc_placement}"
     )
     assert req_default.include_backplate is False, (
+        "nfc_placement=UNDER_HEART should NOT force include_backplate=True"
+    )
+
+    req_front_nobp = GenerateRequest(
+        center_lat=loc["center_lat"],
+        center_lon=loc["center_lon"],
+        capture_size_m=loc["capture_size_m"],
+        nfc_enabled=True,
+        nfc_placement=NfcPlacement.FRONT,
+        include_backplate=False,
+    )
+    assert req_front_nobp.include_backplate is False, (
         "nfc_placement=FRONT should NOT force include_backplate=True"
     )
 
@@ -700,7 +718,250 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
         "nfc_placement=BACK with include_backplate=False did not auto-enable include_backplate"
     )
 
-    # 2. FRONT NFC (default!) matrix across diameters (20/25/30), styles (GALLERY/SYMMETRIC),
+    # 2. UNDER_HEART (NEW DEFAULT!) across ALL 5 MapModes, diameters 20/25/30 mm,
+    #    both frame styles, and edge-clamped heart position
+    uh_modes_tested = 0
+    for mode in MapMode:
+        use_loc = gorky if mode in (MapMode.EMERALD_PARKS, MapMode.PARKS_BLUE_WATER) else loc
+        req_uh = GenerateRequest(
+            center_lat=use_loc["center_lat"],
+            center_lon=use_loc["center_lon"],
+            capture_size_m=use_loc["capture_size_m"],
+            top_text=use_loc["top_text"],
+            bottom_text=use_loc["bottom_text"],
+            map_mode=mode,
+            frame_style=FrameStyle.GALLERY_MINIMAL,
+            include_backplate=True,
+            nfc_enabled=True,
+            nfc_placement=NfcPlacement.UNDER_HEART,
+            nfc_diameter_mm=25.0,
+        )
+        req_plain = req_uh.model_copy(update={"nfc_enabled": False})
+        map_2d = get_map_2d(req_uh)
+        b_uh = build_all_meshes(req_uh, map_2d)
+        b_plain = build_all_meshes(req_plain, map_2d)
+        label = f"NFC_UNDER_HEART({mode.value})"
+
+        assert b_uh.nfc_placement == "under_heart"
+        assert b_uh.nfc_pause_layer == NFC_UNDER_HEART_PAUSE_LAYER == 9, (
+            f"{label}: nfc_pause_layer={b_uh.nfc_pause_layer} != 9"
+        )
+        assert b_uh.nfc_pause_z_mm == NFC_UNDER_HEART_CAVITY_TOP_Z_MM == 1.60, (
+            f"{label}: nfc_pause_z_mm={b_uh.nfc_pause_z_mm} != 1.60"
+        )
+        assert (b_uh.frame_outer_width_mm, b_uh.frame_outer_height_mm, b_uh.frame_depth_mm) == (
+            126.0,
+            144.0,
+            18.0,
+        ), f"{label}: outer frame dims changed: {b_uh.frame_outer_width_mm}x{b_uh.frame_outer_height_mm}x{b_uh.frame_depth_mm}"
+        assert b_uh.ams_swaps == b_plain.ams_swaps, (
+            f"{label}: UNDER_HEART added extra AMS swaps ({b_uh.ams_swaps} vs {b_plain.ams_swaps})"
+        )
+        assert all(p.name != "NFC_Ghost" for p in b_uh.parts), (
+            f"{label}: NFC_Ghost must NEVER appear in bundle.parts"
+        )
+        assert all(p.assembly != "nfc_plate" for p in b_uh.parts), (
+            f"{label}: nfc_plate must not appear in UNDER_HEART mode"
+        )
+
+        for part in b_uh.parts:
+            assert_mesh_valid(part.mesh, f"{label}/{part.name}")
+            assert part.extruder_slot in (1, 2, 3, 4), (
+                f"{label}/{part.name}: invalid slot {part.extruder_slot}"
+            )
+
+        parts_uh = {p.name: p for p in b_uh.parts}
+        parts_plain = {p.name: p for p in b_plain.parts}
+
+        # Frame_Body outer extents strictly 126 x 144 x 18
+        fb_ext = parts_uh["Frame_Body"].mesh.extents
+        assert abs(fb_ext[0] - 126.0) < 0.05 and abs(fb_ext[1] - 144.0) < 0.05 and abs(fb_ext[2] - 18.0) < 0.05, (
+            f"{label}: Frame_Body extents {fb_ext} != 126x144x18"
+        )
+
+        # Heart_Pin top Z in assembled pose <= 18.05 mm (never protrudes past front bezel!)
+        hp = parts_uh["Heart_Pin"]
+        hp_top_z = float(hp.mesh.bounds[1][2]) + hp.preview_offset[2]
+        assert hp_top_z <= FRAME_DEPTH_MM + 0.05, (
+            f"{label}: Heart_Pin top Z={hp_top_z:.2f} protrudes past {FRAME_DEPTH_MM} mm bezel"
+        )
+
+        # Verify base mesh has genuine internal hollow cavity at Z=0.60..1.60 around (nfc_cx, nfc_cy)
+        base_name = next(
+            nm for nm in ("Map_Base", "Map_Water_Base", "Map_Park_Base") if nm in parts_uh
+        )
+        base_uh = parts_uh[base_name]
+        base_plain = parts_plain[base_name]
+        map_preview_z = base_uh.preview_offset[2]
+        assert b_uh.nfc_slice_preview_z_mm is not None
+        assert (
+            map_preview_z + NFC_UNDER_HEART_FLOOR_Z_MM
+            < b_uh.nfc_slice_preview_z_mm
+            < map_preview_z + NFC_UNDER_HEART_CAVITY_TOP_Z_MM
+        ), (
+            f"{label}: nfc_slice_preview_z_mm={b_uh.nfc_slice_preview_z_mm} outside cavity "
+            f"({map_preview_z + 0.60:.2f}..{map_preview_z + 1.60:.2f})"
+        )
+
+        # Exact volume reduction check vs solid plate of equal outer thickness
+        z_shift = 1.00 if mode == MapMode.CLASSIC_BW else 1.20
+        tile_area = _rounded_rect(b_uh.map_tile_mm, b_uh.map_tile_mm, 0.6).area
+        r_pocket = (req_uh.nfc_diameter_mm + NFC_XY_CLEARANCE_MM) * 0.5
+        expected_cav_vol = float(np.pi * (r_pocket ** 2) * (NFC_UNDER_HEART_CAVITY_TOP_Z_MM - NFC_UNDER_HEART_FLOOR_Z_MM))
+        vol_solid_equiv = abs(float(base_plain.mesh.volume)) + tile_area * z_shift
+        actual_cav_vol = vol_solid_equiv - abs(float(base_uh.mesh.volume))
+        assert abs(actual_cav_vol - expected_cav_vol) < 12.0, (
+            f"{label}: cavity volume reduction {actual_cav_vol:.1f} mm3 != expected {expected_cav_vol:.1f} mm3"
+        )
+
+        # Verify hollow interior at (nfc_cx, nfc_cy, 1.10) via ray / ring check
+        verts = base_uh.mesh.vertices
+        cavity_band_mask = (verts[:, 2] >= 0.59) & (verts[:, 2] <= 1.61)
+        band_xy = verts[cavity_band_mask][:, :2]
+        dists = np.hypot(band_xy[:, 0] - b_uh.nfc_cx_mm, band_xy[:, 1] - b_uh.nfc_cy_mm)
+        ring_verts = dists[np.abs(dists - r_pocket) < 0.15]
+        assert len(ring_verts) >= 48, (
+            f"{label}: expected circular cavity wall vertices around ({b_uh.nfc_cx_mm},{b_uh.nfc_cy_mm}) r={r_pocket:.2f}, got {len(ring_verts)}"
+        )
+
+        # Verify spacer pads on Frame_Backplate stop cleanly below map_preview_z
+        bp_uh = parts_uh["Frame_Backplate"]
+        bp_top_z = float(bp_uh.mesh.bounds[1][2]) + bp_uh.preview_offset[2]
+        assert abs((map_preview_z - bp_top_z) - 0.20) < 0.05, (
+            f"{label}: backplate spacer pad gap {map_preview_z - bp_top_z:.2f} != 0.20 mm"
+        )
+
+        _check_all_in_one_bed_non_overlap(b_uh, label)
+        uh_modes_tested += 1
+
+    # Diameters 20/25/30 mm + edge-clamped heart position (near corner of map window!)
+    uh_diam_cases = [
+        (20.0, 59.9422, 30.3195, FrameStyle.GALLERY_MINIMAL),
+        (25.0, 59.9424, 30.3199, FrameStyle.SYMMETRIC_MINIMAL),
+        (30.0, 59.9372, 30.3092, FrameStyle.GALLERY_MINIMAL),
+    ]
+    for diam, h_lat, h_lon, fstyle in uh_diam_cases:
+        req_edge = GenerateRequest(
+            center_lat=loc["center_lat"],
+            center_lon=loc["center_lon"],
+            capture_size_m=loc["capture_size_m"],
+            heart_lat=h_lat,
+            heart_lon=h_lon,
+            frame_style=fstyle,
+            map_mode=MapMode.BLUE_RIVERS,
+            nfc_enabled=True,
+            nfc_placement=NfcPlacement.UNDER_HEART,
+            nfc_diameter_mm=diam,
+        )
+        m2d_edge = process_map_region(req_edge)
+        b_edge = build_all_meshes(req_edge, m2d_edge)
+        label = f"NFC_UNDER_HEART_EDGE(d={diam},{fstyle.value})"
+        for part in b_edge.parts:
+            assert_mesh_valid(part.mesh, f"{label}/{part.name}")
+        r_p = (diam + NFC_XY_CLEARANCE_MM) * 0.5
+        max_off = max(0.0, b_edge.map_tile_mm * 0.5 - r_p - 2.4)
+        assert abs(b_edge.nfc_cx_mm) <= max_off + 1e-3 and abs(b_edge.nfc_cy_mm) <= max_off + 1e-3, (
+            f"{label}: cavity center ({b_edge.nfc_cx_mm},{b_edge.nfc_cy_mm}) exceeds max_off={max_off:.2f}"
+        )
+        # Verify edge heart actually triggered clamping on at least one axis
+        assert m2d_edge.heart_xy_mm is not None
+        hx, hy = m2d_edge.heart_xy_mm
+        if abs(hx) > max_off + 0.5 or abs(hy) > max_off + 0.5:
+            assert (
+                abs(abs(b_edge.nfc_cx_mm) - max_off) < 0.02
+                or abs(abs(b_edge.nfc_cy_mm) - max_off) < 0.02
+            ), f"{label}: edge heart ({hx:.1f},{hy:.1f}) was not clamped to max_off={max_off:.2f}"
+        hp_e = next(p for p in b_edge.parts if p.name == "Heart_Pin")
+        assert float(hp_e.mesh.bounds[1][2]) + hp_e.preview_offset[2] <= FRAME_DEPTH_MM + 0.05
+
+    # UNDER_HEART GLB preview, .3MF, _PACK.zip, and /api/preview stats check (6-color worst case!)
+    req_uh_full = GenerateRequest(
+        center_lat=gorky["center_lat"],
+        center_lon=gorky["center_lon"],
+        capture_size_m=gorky["capture_size_m"],
+        top_text=gorky["top_text"],
+        bottom_text=gorky["bottom_text"],
+        map_mode=MapMode.PARKS_BLUE_WATER,
+        frame_color=FilamentColor.BROWN,
+        marker_color=FilamentColor.RED,
+        nfc_enabled=True,
+        nfc_placement=NfcPlacement.UNDER_HEART,
+        nfc_diameter_mm=25.0,
+    )
+    b_uh_full = build_all_meshes(req_uh_full, get_map_2d(req_uh_full))
+    glb_uh = build_preview_glb_bytes(b_uh_full)
+    gltf_uh = _parse_glb_json(glb_uh)
+    nodes_uh = {n.get("name") for n in gltf_uh.get("nodes", [])}
+    assert "NFC_Ghost" in nodes_uh, f"NFC_Ghost missing from UNDER_HEART GLB nodes: {nodes_uh}"
+
+    scene_uh = trimesh.load(io.BytesIO(glb_uh), file_type="glb")
+    ghost_uh = scene_uh.geometry["NFC_Ghost"]
+    gc = ghost_uh.centroid
+    assert abs(float(gc[0]) - b_uh_full.nfc_cx_mm) < 0.05, (
+        f"UNDER_HEART NFC_Ghost X={gc[0]:.2f} != {b_uh_full.nfc_cx_mm:.2f}"
+    )
+    assert abs(float(gc[1]) - b_uh_full.nfc_cy_mm) < 0.05, (
+        f"UNDER_HEART NFC_Ghost Y={gc[1]:.2f} != {b_uh_full.nfc_cy_mm:.2f}"
+    )
+    assert abs(float(gc[2]) - b_uh_full.nfc_ghost_z_mm) < 0.05, (
+        f"UNDER_HEART NFC_Ghost Z={gc[2]:.3f} != {b_uh_full.nfc_ghost_z_mm:.3f}"
+    )
+
+    threemf_uh = build_3mf_bytes(b_uh_full)
+    exts_uh = _extract_3mf_extruders(threemf_uh, "nfc_under_heart.3mf")
+    with zipfile.ZipFile(io.BytesIO(threemf_uh), "r") as zf:
+        for nm in zf.namelist():
+            txt = zf.read(nm).decode("utf-8", errors="ignore")
+            assert "NFC_Ghost" not in txt, f"NFC_Ghost leaked into UNDER_HEART 3MF ({nm})"
+
+    pack_uh = build_stl_zip_bytes(b_uh_full, req_uh_full)
+    found_uh_guide = False
+    with zipfile.ZipFile(io.BytesIO(pack_uh), "r") as zf:
+        names_uh = zf.namelist()
+        assert "04_Плашка_NFC.3mf" not in names_uh, (
+            "04_Плашка_NFC.3mf must NOT be in UNDER_HEART ZIP"
+        )
+        for nm in names_uh:
+            assert "NFC_Ghost" not in nm, f"NFC_Ghost leaked into UNDER_HEART ZIP filename: {nm}"
+            raw = zf.read(nm)
+            if nm.lower().endswith(".3mf"):
+                _extract_3mf_extruders(raw, f"nfc_uh_pack/{nm}")
+                with zipfile.ZipFile(io.BytesIO(raw), "r") as inner_zf:
+                    for inm in inner_zf.namelist():
+                        assert "NFC_Ghost" not in inner_zf.read(inm).decode("utf-8", errors="ignore"), (
+                            f"NFC_Ghost leaked into {nm}/{inm}"
+                        )
+            elif nm == "ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt":
+                found_uh_guide = True
+                guide = raw.decode("utf-8")
+                assert "02_Карта.3mf" in guide, "Missing 02_Карта.3mf in UNDER_HEART guide"
+                assert "Слой 9" in guide and "1.60 мм" in guide, (
+                    "Missing Layer 9 (Z = 1.60 mm) pause step in UNDER_HEART guide"
+                )
+                assert "Добавить паузу" in guide and "Add Pause" in guide, (
+                    "Missing Add Pause instruction in UNDER_HEART guide"
+                )
+                assert "Ø 25 мм" in guide and "1.0 мм" in guide, (
+                    "Missing NFC diameter/depth in UNDER_HEART guide"
+                )
+                assert "сердечку" in guide, "Missing heart scan guidance in UNDER_HEART guide"
+                low_guide = guide.lower()
+                for bad in FORBIDDEN_SUBSTRINGS:
+                    assert bad not in low_guide, f"Forbidden string '{bad}' in UNDER_HEART guide"
+    assert found_uh_guide, "Missing ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt in UNDER_HEART ZIP"
+
+    # Verify /api/preview exposes nfc_pause_layer, nfc_pause_z_mm, nfc_slice_preview_z_mm
+    client = TestClient(app)
+    resp_uh = client.post("/api/preview", json=req_uh_full.model_dump(mode="json"))
+    assert resp_uh.status_code == 200, f"POST /api/preview (UNDER_HEART) -> {resp_uh.status_code}"
+    st_uh = resp_uh.json()["stats"]
+    assert st_uh["nfc_pause_layer"] == 9, f"API nfc_pause_layer={st_uh['nfc_pause_layer']}"
+    assert st_uh["nfc_pause_z_mm"] == 1.6, f"API nfc_pause_z_mm={st_uh['nfc_pause_z_mm']}"
+    assert st_uh["nfc_slice_preview_z_mm"] == b_uh_full.nfc_slice_preview_z_mm, (
+        f"API nfc_slice_preview_z_mm={st_uh['nfc_slice_preview_z_mm']} != {b_uh_full.nfc_slice_preview_z_mm}"
+    )
+
+    # 3. FRONT NFC matrix across diameters (20/25/30), styles (GALLERY/SYMMETRIC),
     #    icon mark (True/False), and windows (90/110/130)
     front_cases = [
         (20.0, FrameStyle.GALLERY_MINIMAL, True, 90.0),
@@ -991,9 +1252,10 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
         assert "0.6 мм" in guide_back and "Frame_Backplate" in guide_back
 
     return (
-        f"FRONT ({len(front_cases)} cases: flush 0.80mm plate Z=17.2..18.0, text Z=18.0..18.8, "
-        f"04_Плашка_NFC.3mf, GLB Ghost Z=16.05..16.50, extruders={sorted(exts_front)}) + "
-        f"BACK ({len(back_cases)} cases: watertight, auto-backplate, min clearance={min_clearance:.2f} mm) PASS"
+        f"UNDER_HEART ({uh_modes_tested}/5 MapModes + 20/25/30mm edge-clamped: watertight cavity Z=0.6..1.6, "
+        f"Layer 9 pause, 126×144×18 unchanged, Heart<=18.0mm, extruders={sorted(exts_uh)}) + "
+        f"FRONT ({len(front_cases)} cases: flush 0.80mm plate Z=17.2..18.0, 04_Плашка_NFC.3mf, extruders={sorted(exts_front)}) + "
+        f"BACK ({len(back_cases)} cases: min clearance={min_clearance:.2f} mm) PASS"
     )
 
 

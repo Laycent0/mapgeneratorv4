@@ -62,7 +62,11 @@ def build_preview_glb_bytes(bundle: BuildBundle) -> bytes:
             height=0.45,
             sections=48,
         )
-        if bundle.nfc_placement == "front":
+        if bundle.nfc_placement == "under_heart":
+            ghost_mesh.apply_translation(
+                [bundle.nfc_cx_mm, bundle.nfc_cy_mm, bundle.nfc_ghost_z_mm]
+            )
+        elif bundle.nfc_placement == "front":
             ghost_mesh.apply_translation([0.0, bundle.nfc_front_yc_mm, 16.275])
         else:
             ghost_mesh.apply_translation([0.0, 0.0, 0.875])
@@ -416,7 +420,23 @@ def build_stl_zip_bytes(bundle: BuildBundle, req: GenerateRequest) -> bytes:
         )
         if req.nfc_enabled:
             slot_d = req.nfc_diameter_mm + 0.8
-            if req.nfc_placement == NfcPlacement.FRONT:
+            if req.nfc_placement == NfcPlacement.UNDER_HEART:
+                guide_lines.extend(
+                    [
+                        "",
+                        "--- ВСТРОЕННЫЙ КАРМАН ПОД NFC-МЕТКУ МЕЖДУ СЛОЯМИ КАРТЫ (ПРЯМО ПОД СЕРДЕЧКОМ) ---",
+                        f"Параметры кармана: метка Ø {req.nfc_diameter_mm:.0f} мм, диаметр посадочного гнезда {slot_d:.1f} мм,",
+                        "глубина полости 1.0 мм (5 слоёв: Z = 0.60..1.60 мм), дно 0.6 мм (3 слоя), верхнее перекрытие 0.6 мм (3 слоя).",
+                        "Заранее запишите на NFC-метку нужную ссылку, плейлист, фото или сообщение (например, через NFC Tools).",
+                        "Пошаговая инструкция по вклейке метки в Bambu Studio:",
+                        "1. Откройте пластину 02_Карта.3mf (высота слоя 0.20 мм, поддержки выключены).",
+                        "2. В режиме «Предпросмотр» (Preview) наведите правый ползунок слоёв на Слой 9 (Z = 1.60 мм) — это первый слой перекрытия круглого кармана под сердечком.",
+                        "3. Нажмите ПКМ на значок + на ползунке → «Добавить паузу» (Add Pause).",
+                        f"4. Запустите печать. Когда Bambu A1 остановится перед 9-м слоем, аккуратно вклейте записанную NFC-метку (Ø {req.nfc_diameter_mm:.0f} мм) внутрь открытого круглого кармана (глубина 1.0 мм — сопло метку не заденет!) и нажмите Продолжить (Resume).",
+                        "5. Принтер запечатает метку внутри карты прямо под сердечком! Для сканирования поднесите телефон (верхний край iPhone или спинку Android) прямо к сердечку с лицевой стороны.",
+                    ]
+                )
+            elif req.nfc_placement == NfcPlacement.FRONT:
                 icon_note = (
                     "к нижней плашке (ориентир — рельефный значок волн NFC справа)!"
                     if req.nfc_icon_mark

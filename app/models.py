@@ -52,6 +52,7 @@ class MarkerStyle(str, Enum):
 
 
 class NfcPlacement(str, Enum):
+    UNDER_HEART = "under_heart"
     FRONT = "front"
     BACK = "back"
 
@@ -86,7 +87,7 @@ class GenerateRequest(BaseModel):
     include_backplate: bool = True
     exclude_marker_from_3mf: bool = False
     nfc_enabled: bool = False
-    nfc_placement: NfcPlacement = NfcPlacement.FRONT
+    nfc_placement: NfcPlacement = NfcPlacement.UNDER_HEART
     nfc_diameter_mm: float = Field(25.0, ge=20.0, le=35.0)
     nfc_icon_mark: bool = True
 
@@ -146,6 +147,9 @@ class PreviewStats(BaseModel):
     fits_a1_bed: bool
     parts: List[PartSummary]
     warnings: List[str] = []
+    nfc_pause_layer: Optional[int] = None
+    nfc_pause_z_mm: Optional[float] = None
+    nfc_slice_preview_z_mm: Optional[float] = None
 
 
 class PreviewResponse(BaseModel):

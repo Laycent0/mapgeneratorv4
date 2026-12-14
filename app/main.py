@@ -164,6 +164,9 @@ def generate_preview(req: GenerateRequest) -> PreviewResponse:
         fits_a1_bed=bundle.fits_a1_bed,
         parts=bundle.part_summaries,
         warnings=map_2d.warnings,
+        nfc_pause_layer=bundle.nfc_pause_layer,
+        nfc_pause_z_mm=bundle.nfc_pause_z_mm,
+        nfc_slice_preview_z_mm=bundle.nfc_slice_preview_z_mm,
     )
     return PreviewResponse(
         job_id=job_id,

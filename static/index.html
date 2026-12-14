@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#ffffff" id="meta-theme-color" />
   <title>MapFrame Studio v4 — 3D-генератор архитектурных карт</title>
   <link rel="stylesheet" href="/static/vendor/maplibre-gl.css" />
-  <link rel="stylesheet" href="/static/style.css?v=4.4" />
+  <link rel="stylesheet" href="/static/style.css?v=4.5" />
   <script type="importmap">
     {
       "imports": {
@@ -352,17 +352,25 @@
 
           <div id="nfc-controls" class="nfc-subpanel hidden">
             <div class="field-label">
-              <span>Сторона сканирования</span>
-              <div class="segmented" id="nfc-placement-group">
+              <span>Где спрятать NFC</span>
+              <div class="segmented segmented-3" id="nfc-placement-group">
                 <label class="seg-btn active">
-                  <input type="radio" name="nfc_placement" value="front" checked />
-                  <span>Спереди (подиум)</span>
+                  <input type="radio" name="nfc_placement" value="under_heart" checked />
+                  <span>Под сердцем</span>
+                </label>
+                <label class="seg-btn">
+                  <input type="radio" name="nfc_placement" value="front" />
+                  <span>Подиум</span>
                 </label>
                 <label class="seg-btn">
                   <input type="radio" name="nfc_placement" value="back" />
-                  <span>Сзади (крышка)</span>
+                  <span>Крышка</span>
                 </label>
               </div>
+            </div>
+
+            <div id="nfc-pause-badge" class="nfc-pause-badge">
+              Пауза в Bambu Studio: перед слоем 9 (Z = 1.60 мм) на 02_Карта.3mf
             </div>
 
             <div class="field-label">
@@ -383,13 +391,13 @@
               </div>
             </div>
 
-            <label class="checkbox-row">
+            <label id="nfc-icon-row" class="checkbox-row hidden">
               <input type="checkbox" id="inp-nfc-icon" checked />
               <span>Значок NFC на корпусе (куда приложить)</span>
             </label>
 
             <div class="nfc-footer-row">
-              <span id="nfc-hint" class="nfc-hint">Карман спереди под плашкой с текстом (0.8 мм) — мгновенное считывание со стороны сердца, без поддержек.</span>
+              <span id="nfc-hint" class="nfc-hint">Полость между слоями карты прямо под сердечком — рамка не меняется, сканируется спереди.</span>
               <button id="btn-nfc-inspect" class="link-btn" type="button">Показать слот в 3D →</button>
             </div>
           </div>
@@ -552,7 +560,7 @@
         <div class="layer-slicer" id="layer-slicer" title="Срез по высоте слоёв Z (0.0 .. 18.8 мм)">
           <span class="slicer-title">СЛОИ</span>
           <div class="slicer-track-wrap">
-            <input type="range" id="inp-layer-slice" min="0" max="18.8" step="0.1" value="18.8" aria-label="Высота среза слоёв в мм" />
+            <input type="range" id="inp-layer-slice" min="0" max="18.8" step="0.05" value="18.8" aria-label="Высота среза слоёв в мм" />
           </div>
           <button type="button" id="btn-slice-reset" class="slicer-readout" title="Сбросить срез на полную высоту">18.8 мм</button>
         </div>
@@ -639,6 +647,6 @@
     </button>
   </nav>
 
-  <script type="module" src="/static/app.js?v=4.4"></script>
+  <script type="module" src="/static/app.js?v=4.5"></script>
 </body>
 </html>

@@ -50,6 +50,12 @@ NFC_FRONT_RABBET_Z0_MM = round(FRAME_DEPTH_MM - NFC_FRONT_PLATE_THICK_MM, 2)  # 
 NFC_FRONT_POCKET_Z0_MM = round(NFC_FRONT_RABBET_Z0_MM - NFC_FRONT_POCKET_DEPTH_MM, 2)  # 16.00 mm
 NFC_FRONT_PLATE_CLEARANCE_MM = 0.22  # per side -> 0.44 mm total drop-in gap
 
+NFC_UNDER_HEART_POCKET_STOP_Z_MM = 9.0  # shifts map +2.0 mm closer to front face while keeping buildings (<=16.2 mm) & heart (<=18.0 mm) safely inside 18.0 mm frame
+NFC_UNDER_HEART_FLOOR_Z_MM = 0.60  # 3 solid bottom layers (0.0..0.60, with 0.40/0.20 chamfer on layers 1-2)
+NFC_UNDER_HEART_CAVITY_TOP_Z_MM = 1.60  # 1.00 mm = 5 layers tall hollow cavity -> PAUSE BEFORE LAYER 9 (Z = 1.60 mm)
+NFC_UNDER_HEART_CEILING_TOP_Z_MM = 2.20  # 0.60 mm = 3 solid layers sealing the tag cleanly
+NFC_UNDER_HEART_PAUSE_LAYER = 9
+
 FILAMENT_META: Dict[FilamentColor, Tuple[str, str]] = {
     FilamentColor.BLACK: ("Чёрный PLA", "#18181b"),
     FilamentColor.WHITE: ("Белый PLA", "#f4f4f5"),
@@ -140,10 +146,16 @@ class BuildBundle:
     fits_a1_bed: bool
     part_summaries: List[PartSummary]
     nfc_enabled: bool = False
-    nfc_placement: str = "front"
+    nfc_placement: str = "under_heart"
     nfc_diameter_mm: float = 25.0
     nfc_icon_mark: bool = True
     nfc_front_yc_mm: float = 0.0
+    nfc_cx_mm: float = 0.0
+    nfc_cy_mm: float = 0.0
+    nfc_ghost_z_mm: float = 0.0
+    nfc_pause_layer: Optional[int] = None
+    nfc_pause_z_mm: Optional[float] = None
+    nfc_slice_preview_z_mm: Optional[float] = None
 
 
 def _extract_polys(geom: Any) -> List[Polygon]:
@@ -285,11 +297,42 @@ def _extrude_beveled_plate(tile_poly: Polygon, z_top: float) -> List[trimesh.Tri
     return slabs
 
 
+def _extrude_beveled_plate_with_nfc_cavity(
+    tile_poly: Polygon,
+    z_top: float,
+    nfc_cx: float,
+    nfc_cy: float,
+    r_pocket: float,
+) -> List[trimesh.Trimesh]:
+    """Extrude base plate with 0.40 mm bottom chamfer and internal hollow circular NFC cavity at Z=0.60..1.60."""
+    cavity = Point(nfc_cx, nfc_cy).buffer(r_pocket, quad_segs=48)
+    slabs: List[trimesh.Trimesh] = []
+    specs = (
+        (0.0, 0.20, tile_poly.buffer(-0.40, join_style="round")),
+        (0.20, 0.40, tile_poly.buffer(-0.20, join_style="round")),
+        (0.40, NFC_UNDER_HEART_FLOOR_Z_MM, tile_poly),
+        (
+            NFC_UNDER_HEART_FLOOR_Z_MM,
+            NFC_UNDER_HEART_CAVITY_TOP_Z_MM,
+            tile_poly.difference(cavity),
+        ),
+        (NFC_UNDER_HEART_CAVITY_TOP_Z_MM, z_top, tile_poly),
+    )
+    for z0, z1, poly in specs:
+        if z1 <= z0 + 1e-4:
+            continue
+        m = extrude_shapely(poly, z0, z1)
+        if m is not None:
+            slabs.append(m)
+    return slabs
+
+
 def _build_frame_body(
     map_window_mm: float,
     frame_style: FrameStyle,
     nfc_front: bool = False,
     nfc_diameter_mm: float = 25.0,
+    pocket_stop_z: float = POCKET_STOP_Z_MM,
 ) -> trimesh.Trimesh:
     """Build sleek 18 mm minimalist gallery frame with 2-stepped labyrinth rabbet, glue wells, nail slot & optional front NFC podium."""
     w_win = map_window_mm
@@ -361,12 +404,13 @@ def _build_frame_body(
     # 5. Z = 3.8 .. 5.2: corner glue micro-well band
     add_slab(outer.difference(pocket_with_wells), 3.8, 5.2)
 
-    # 6. Z = 5.2 .. 7.0: clean drop-in pocket walls
-    add_slab(outer.difference(pocket), 5.2, POCKET_STOP_Z_MM)
+    # 6. Z = 5.2 .. pocket_stop_z: clean drop-in pocket walls
+    chamfer_top_z = round(pocket_stop_z + 2.4, 2)
+    add_slab(outer.difference(pocket), 5.2, pocket_stop_z)
 
-    # 7. Z = 7.0 .. 9.4 (12 layers x 0.20): support-free 45-deg transition from pocket_w to w_win
-    n_chamfer = int(round((CHAMFER_TOP_Z_MM - POCKET_STOP_Z_MM) / LAYER_H))
-    z_c = POCKET_STOP_Z_MM
+    # 7. Z = pocket_stop_z .. chamfer_top_z (12 layers x 0.20): support-free 45-deg transition from pocket_w to w_win
+    n_chamfer = int(round((chamfer_top_z - pocket_stop_z) / LAYER_H))
+    z_c = pocket_stop_z
     for i in range(n_chamfer):
         t = (i + 1) / n_chamfer
         cur_w = pocket_w - t * (pocket_w - w_win)
@@ -375,16 +419,16 @@ def _build_frame_body(
         add_slab(outer.difference(hole), z_c, round(z_c + LAYER_H, 2))
         z_c = round(z_c + LAYER_H, 2)
 
-    # 8. Z = 9.4 .. 18.0: front shadowbox walls (with optional front-podium NFC pocket + rabbet)
+    # 8. Z = chamfer_top_z .. 18.0: front shadowbox walls (with optional front-podium NFC pocket + rabbet)
     if not nfc_front:
-        add_slab(outer.difference(front_opening), CHAMFER_TOP_Z_MM, FRAME_DEPTH_MM)
+        add_slab(outer.difference(front_opening), chamfer_top_z, FRAME_DEPTH_MM)
     else:
         y_c, w_rabbet, h_rabbet, r_pocket = _nfc_front_podium_metrics(
             w_win, bottom_b, nfc_diameter_mm
         )
         front_pocket = Point(0.0, y_c).buffer(r_pocket, quad_segs=48)
         front_rabbet = _rounded_rect(w_rabbet, h_rabbet, 1.2, cx=0.0, cy=y_c)
-        add_slab(outer.difference(front_opening), CHAMFER_TOP_Z_MM, NFC_FRONT_POCKET_Z0_MM)
+        add_slab(outer.difference(front_opening), chamfer_top_z, NFC_FRONT_POCKET_Z0_MM)
         add_slab(
             outer.difference(unary_union([front_opening, front_pocket])),
             NFC_FRONT_POCKET_Z0_MM,
@@ -455,6 +499,7 @@ def _build_frame_backplate(
     nfc_enabled: bool = False,
     nfc_diameter_mm: float = 25.0,
     nfc_icon_mark: bool = True,
+    pocket_stop_z: float = POCKET_STOP_Z_MM,
 ) -> trimesh.Trimesh:
     """Build flush rear backplate with 0.40 mm elephant-foot chamfer, optional NFC pocket, and 4 spacer pads."""
     bp_w = _backplate_width_mm(map_window_mm)
@@ -501,7 +546,7 @@ def _build_frame_backplate(
             slabs.append(m5)
 
     # Slab 6 (Z = 1.40 .. pad_top): 4 internal corner tile spacer pads
-    pad_top = round(POCKET_STOP_Z_MM - flange_thickness_mm - 0.2, 2)
+    pad_top = round(pocket_stop_z - flange_thickness_mm - 0.2, 2)
     if pad_top > 1.4 + 1e-4:
         offset = map_window_mm * 0.42
         pads = unary_union(
@@ -943,24 +988,30 @@ def _assign_ams_slots(
 
 def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundle:
     """Construct all printable watertight meshes, preview offsets, AMS slots, and print estimates."""
-    if req.map_mode == MapMode.PARKS_BLUE_WATER:
-        flange_thickness = 2.8
-        relief_base_z = 2.8
-        map_swaps = 3
-        max_ped_h = 6.8
-    elif req.map_mode in (MapMode.BLUE_RIVERS, MapMode.EMERALD_RIVERS, MapMode.EMERALD_PARKS):
-        flange_thickness = 2.2
-        relief_base_z = 2.2
-        map_swaps = 2
-        max_ped_h = 7.2
-    else:
-        flange_thickness = 2.0
-        relief_base_z = 2.0
-        map_swaps = 1
-        max_ped_h = 7.2
-
+    nfc_under_heart = bool(req.nfc_enabled and req.nfc_placement == NfcPlacement.UNDER_HEART)
     nfc_front = bool(req.nfc_enabled and req.nfc_placement == NfcPlacement.FRONT)
     nfc_back = bool(req.nfc_enabled and req.nfc_placement == NfcPlacement.BACK)
+
+    pocket_stop_z = NFC_UNDER_HEART_POCKET_STOP_Z_MM if nfc_under_heart else POCKET_STOP_Z_MM
+
+    if req.map_mode == MapMode.PARKS_BLUE_WATER:
+        z_shift = 1.20 if nfc_under_heart else 0.0
+        flange_thickness = round(2.8 + z_shift, 2)
+        relief_base_z = flange_thickness
+        map_swaps = 3
+        max_ped_h = 5.0 if nfc_under_heart else 6.8
+    elif req.map_mode in (MapMode.BLUE_RIVERS, MapMode.EMERALD_RIVERS, MapMode.EMERALD_PARKS):
+        z_shift = 1.20 if nfc_under_heart else 0.0
+        flange_thickness = round(2.2 + z_shift, 2)
+        relief_base_z = flange_thickness
+        map_swaps = 2
+        max_ped_h = 5.0 if nfc_under_heart else 7.2
+    else:
+        z_shift = 1.00 if nfc_under_heart else 0.0
+        flange_thickness = round(2.0 + z_shift, 2)
+        relief_base_z = flange_thickness
+        map_swaps = 1
+        max_ped_h = 5.0 if nfc_under_heart else 7.2
 
     map_tile_mm = req.map_window_mm + FLANGE_WIDTH_MM * 2.0
     backplate_mm = _backplate_width_mm(req.map_window_mm)
@@ -973,6 +1024,15 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
     nfc_front_yc_mm = (
         round(-(req.map_window_mm * 0.5) - (bottom_b * 0.5), 2) if nfc_front else 0.0
     )
+
+    r_pocket = (req.nfc_diameter_mm + NFC_XY_CLEARANCE_MM) * 0.5
+    nfc_cx = 0.0
+    nfc_cy = 0.0
+    if nfc_under_heart:
+        target_hx, target_hy = map_2d.heart_xy_mm if map_2d.heart_xy_mm is not None else (0.0, 0.0)
+        max_off = max(0.0, map_tile_mm * 0.5 - r_pocket - 2.4)
+        nfc_cx = round(max(-max_off, min(max_off, float(target_hx))), 3)
+        nfc_cy = round(max(-max_off, min(max_off, float(target_hy))), 3)
 
     parts: List[BuiltPart] = []
 
@@ -1007,6 +1067,7 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         req.frame_style,
         nfc_front=nfc_front,
         nfc_diameter_mm=req.nfc_diameter_mm,
+        pocket_stop_z=pocket_stop_z,
     )
     add_part(
         name="Frame_Body",
@@ -1065,6 +1126,7 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             nfc_enabled=nfc_back,
             nfc_diameter_mm=req.nfc_diameter_mm,
             nfc_icon_mark=req.nfc_icon_mark,
+            pocket_stop_z=pocket_stop_z,
         )
         add_part(
             name="Frame_Backplate",
@@ -1134,7 +1196,14 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             park_ribs.difference(park_supports), min_area=0.06, simplify_tol=0.04
         )
 
-    map_preview_z = round(POCKET_STOP_Z_MM - flange_thickness, 2)
+    map_preview_z = round(pocket_stop_z - flange_thickness, 2)
+
+    def _make_base_plate(z_top: float) -> List[trimesh.Trimesh]:
+        if nfc_under_heart:
+            return _extrude_beveled_plate_with_nfc_cavity(
+                tile_poly, z_top, nfc_cx, nfc_cy, r_pocket
+            )
+        return _extrude_beveled_plate(tile_poly, z_top)
 
     # 5. Map Tile Base / Land Mask per MapMode (ZERO same-layer color mixing!)
     if req.map_mode in (MapMode.BLUE_RIVERS, MapMode.EMERALD_RIVERS):
@@ -1152,11 +1221,14 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             else tile_poly
         )
 
-        # 0.0..1.0 beveled plate + 1.0..1.4 (land backing + bridge backing + water wave ribs)
-        wb_slabs: List[trimesh.Trimesh] = _extrude_beveled_plate(tile_poly, 1.0)
+        # 0.0..(1.0+z_shift) beveled plate + (1.0+z_shift)..(1.4+z_shift) (land backing + bridge backing + water wave ribs)
+        z_b1 = round(1.0 + z_shift, 2)
+        z_b2 = round(1.4 + z_shift, 2)
+        z_b3 = round(2.2 + z_shift, 2)
+        wb_slabs: List[trimesh.Trimesh] = _make_base_plate(z_b1)
         for geom_part in (land_outer, bridge_deck, water_ribs):
             if geom_part is not None:
-                m_part = extrude_shapely(geom_part, 1.0, 1.4)
+                m_part = extrude_shapely(geom_part, z_b1, z_b2)
                 if m_part is not None:
                     wb_slabs.append(m_part)
         wb_mesh = trimesh.util.concatenate(wb_slabs)
@@ -1170,11 +1242,11 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             preview_offset=(0.0, 0.0, map_preview_z),
         )
 
-        # 1.4..2.2 Black Land Mask (land + bridge decks)
+        # (1.4+z_shift)..(2.2+z_shift) Black Land Mask (land + bridge decks)
         lm_slabs: List[trimesh.Trimesh] = []
         for geom_part in (land_outer, bridge_deck):
             if geom_part is not None:
-                m_part = extrude_shapely(geom_part, 1.4, 2.2)
+                m_part = extrude_shapely(geom_part, z_b2, z_b3)
                 if m_part is not None:
                     lm_slabs.append(m_part)
         if lm_slabs:
@@ -1196,11 +1268,16 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             else tile_poly
         )
 
-        # 0.0..1.0 beveled plate + 1.0..1.4 (urban backing + park_supports backing + botanical ribs)
-        pb_slabs: List[trimesh.Trimesh] = _extrude_beveled_plate(tile_poly, 1.0)
+        # 0.0..(1.0+z_shift) beveled plate + (1.0+z_shift)..(1.4+z_shift) (urban backing + park_supports backing + botanical ribs)
+        z_p1 = round(1.0 + z_shift, 2)
+        z_p2 = round(1.4 + z_shift, 2)
+        z_p3 = round(1.8 + z_shift, 2)
+        z_p4 = round(2.0 + z_shift, 2)
+        z_p5 = round(2.2 + z_shift, 2)
+        pb_slabs: List[trimesh.Trimesh] = _make_base_plate(z_p1)
         for geom_part in (urban_outer, park_supports, park_ribs):
             if geom_part is not None:
-                m_part = extrude_shapely(geom_part, 1.0, 1.4)
+                m_part = extrude_shapely(geom_part, z_p1, z_p2)
                 if m_part is not None:
                     pb_slabs.append(m_part)
         pb_mesh = trimesh.util.concatenate(pb_slabs)
@@ -1214,7 +1291,7 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             preview_offset=(0.0, 0.0, map_preview_z),
         )
 
-        # 1.4..2.2 Black urban ground + park_supports + recessed dark water 1.4..1.8 / waves 1.8..2.0
+        # (1.4+z_shift)..(2.2+z_shift) Black urban ground + park_supports + recessed dark water / waves
         lm_slabs = []
         if map_2d.water is not None:
             urban_dry_clean = (
@@ -1226,7 +1303,7 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             )
             for geom_part in (urban_dry_clean, park_supports, bridge_deck):
                 if geom_part is not None:
-                    m_part = extrude_shapely(geom_part, 1.4, 2.2)
+                    m_part = extrude_shapely(geom_part, z_p2, z_p5)
                     if m_part is not None:
                         lm_slabs.append(m_part)
 
@@ -1235,17 +1312,17 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             )
             water_net_clean = _clean_poly_geom(water_net, min_area=0.05, simplify_tol=0.04)
             if water_net_clean is not None:
-                m_wn = extrude_shapely(water_net_clean, 1.4, 1.8)
+                m_wn = extrude_shapely(water_net_clean, z_p2, z_p3)
                 if m_wn is not None:
                     lm_slabs.append(m_wn)
             if water_ribs is not None:
-                m_wr = extrude_shapely(water_ribs, 1.8, 2.0)
+                m_wr = extrude_shapely(water_ribs, z_p3, z_p4)
                 if m_wr is not None:
                     lm_slabs.append(m_wr)
         else:
             for geom_part in (urban_outer, park_supports):
                 if geom_part is not None:
-                    m_part = extrude_shapely(geom_part, 1.4, 2.2)
+                    m_part = extrude_shapely(geom_part, z_p2, z_p5)
                     if m_part is not None:
                         lm_slabs.append(m_part)
 
@@ -1273,11 +1350,17 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             urban_raw = urban_raw.difference(map_2d.parks)
         urban_outer = _clean_poly_geom(urban_raw, min_area=0.05, simplify_tol=0.04)
 
-        # Band 1: Z = 0.0 .. 1.4 (100% BLUE)
-        wb_slabs = _extrude_beveled_plate(tile_poly, 1.0)
+        z_c1 = round(1.0 + z_shift, 2)
+        z_c2 = round(1.4 + z_shift, 2)
+        z_c3 = round(1.8 + z_shift, 2)
+        z_c4 = round(2.0 + z_shift, 2)
+        z_c5 = round(2.8 + z_shift, 2)
+
+        # Band 1: Z = 0.0 .. (1.4+z_shift) (100% BLUE)
+        wb_slabs = _make_base_plate(z_c1)
         for geom_part in (land_outer, bridge_deck, water_ribs):
             if geom_part is not None:
-                m_part = extrude_shapely(geom_part, 1.0, 1.4)
+                m_part = extrude_shapely(geom_part, z_c1, z_c2)
                 if m_part is not None:
                     wb_slabs.append(m_part)
         wb_mesh = trimesh.util.concatenate(wb_slabs)
@@ -1291,16 +1374,16 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             preview_offset=(0.0, 0.0, map_preview_z),
         )
 
-        # Band 2: Z = 1.4 .. 2.0 (100% EMERALD — exposed parks at 1.4..1.8 + foliage ribs 1.8..2.0 + solid backing under urban/supports/bridges to 2.0)
+        # Band 2: Z = (1.4+z_shift) .. (2.0+z_shift) (100% EMERALD)
         pm_slabs: List[trimesh.Trimesh] = []
         for geom_part in (land_outer, bridge_deck):
             if geom_part is not None:
-                m_part = extrude_shapely(geom_part, 1.4, 1.8)
+                m_part = extrude_shapely(geom_part, z_c2, z_c3)
                 if m_part is not None:
                     pm_slabs.append(m_part)
         for geom_part in (urban_outer, park_supports, bridge_deck, park_ribs):
             if geom_part is not None:
-                m_part = extrude_shapely(geom_part, 1.8, 2.0)
+                m_part = extrude_shapely(geom_part, z_c3, z_c4)
                 if m_part is not None:
                     pm_slabs.append(m_part)
         if pm_slabs:
@@ -1315,11 +1398,11 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
                 preview_offset=(0.0, 0.0, map_preview_z),
             )
 
-        # Band 3: Z = 2.0 .. 2.8 (100% BLACK — urban ground + hidden park path supports + bridge decks)
+        # Band 3: Z = (2.0+z_shift) .. (2.8+z_shift) (100% BLACK)
         lm_slabs = []
         for geom_part in (urban_outer, park_supports, bridge_deck):
             if geom_part is not None:
-                m_part = extrude_shapely(geom_part, 2.0, 2.8)
+                m_part = extrude_shapely(geom_part, z_c4, z_c5)
                 if m_part is not None:
                     lm_slabs.append(m_part)
         if lm_slabs:
@@ -1337,8 +1420,13 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
     else:
         # CLASSIC_BW: 2-color Map Base (Black) with recessed water waves + recessed textured parks
         base_slabs: List[trimesh.Trimesh] = []
+        z_bw1 = round(1.2 + z_shift, 2)
+        z_bw_pk = round(1.5 + z_shift, 2)
+        z_bw_wr = round(1.6 + z_shift, 2)
+        z_bw_pr = round(1.7 + z_shift, 2)
+        z_bw_top = round(2.0 + z_shift, 2)
         if map_2d.water is not None or map_2d.parks is not None:
-            base_slabs.extend(_extrude_beveled_plate(tile_poly, 1.2))
+            base_slabs.extend(_make_base_plate(z_bw1))
             urban_land = tile_poly
             if map_2d.water is not None:
                 urban_land = urban_land.difference(map_2d.water)
@@ -1347,12 +1435,12 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             urban_clean = _clean_poly_geom(urban_land, min_area=0.05, simplify_tol=0.04)
             for geom_part in (urban_clean, bridge_deck, park_supports):
                 if geom_part is not None:
-                    m_part = extrude_shapely(geom_part, 1.2, 2.0)
+                    m_part = extrude_shapely(geom_part, z_bw1, z_bw_top)
                     if m_part is not None:
                         base_slabs.append(m_part)
 
             if water_ribs is not None:
-                m_ribs = extrude_shapely(water_ribs, 1.2, 1.6)
+                m_ribs = extrude_shapely(water_ribs, z_bw1, z_bw_wr)
                 if m_ribs is not None:
                     base_slabs.append(m_ribs)
 
@@ -1364,15 +1452,15 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
                 )
                 parks_net_clean = _clean_poly_geom(parks_net, min_area=0.05, simplify_tol=0.04)
                 if parks_net_clean is not None:
-                    m_pk = extrude_shapely(parks_net_clean, 1.2, 1.5)
+                    m_pk = extrude_shapely(parks_net_clean, z_bw1, z_bw_pk)
                     if m_pk is not None:
                         base_slabs.append(m_pk)
                 if park_ribs is not None:
-                    m_pr = extrude_shapely(park_ribs, 1.5, 1.7)
+                    m_pr = extrude_shapely(park_ribs, z_bw_pk, z_bw_pr)
                     if m_pr is not None:
                         base_slabs.append(m_pr)
         else:
-            base_slabs.extend(_extrude_beveled_plate(tile_poly, 2.0))
+            base_slabs.extend(_make_base_plate(z_bw_top))
 
         base_mesh = trimesh.util.concatenate(base_slabs)
         add_part(
@@ -1519,6 +1607,27 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
     estimated_time_min = int(round(total_weight_g * 1.15 + 15 + ams_swaps * 2))
     fits_a1_bed = (w_out <= 250.0) and (h_out <= 250.0)
 
+    if nfc_under_heart:
+        nfc_ghost_z_mm = round(map_preview_z + 0.875, 3)
+        nfc_pause_layer: Optional[int] = NFC_UNDER_HEART_PAUSE_LAYER
+        nfc_pause_z_mm: Optional[float] = NFC_UNDER_HEART_CAVITY_TOP_Z_MM
+        nfc_slice_preview_z_mm: Optional[float] = round(map_preview_z + 1.15, 2)
+    elif nfc_front:
+        nfc_ghost_z_mm = 16.275
+        nfc_pause_layer = None
+        nfc_pause_z_mm = None
+        nfc_slice_preview_z_mm = None
+    elif nfc_back:
+        nfc_ghost_z_mm = 0.875
+        nfc_pause_layer = None
+        nfc_pause_z_mm = None
+        nfc_slice_preview_z_mm = None
+    else:
+        nfc_ghost_z_mm = 0.0
+        nfc_pause_layer = None
+        nfc_pause_z_mm = None
+        nfc_slice_preview_z_mm = None
+
     return BuildBundle(
         parts=parts,
         frame_outer_width_mm=round(w_out, 2),
@@ -1539,4 +1648,10 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         nfc_diameter_mm=req.nfc_diameter_mm,
         nfc_icon_mark=req.nfc_icon_mark,
         nfc_front_yc_mm=nfc_front_yc_mm,
+        nfc_cx_mm=nfc_cx,
+        nfc_cy_mm=nfc_cy,
+        nfc_ghost_z_mm=nfc_ghost_z_mm,
+        nfc_pause_layer=nfc_pause_layer,
+        nfc_pause_z_mm=nfc_pause_z_mm,
+        nfc_slice_preview_z_mm=nfc_slice_preview_z_mm,
     )
