@@ -80,6 +80,9 @@ class GenerateRequest(BaseModel):
     marker_color: FilamentColor = FilamentColor.RED
     include_backplate: bool = True
     exclude_marker_from_3mf: bool = False
+    nfc_enabled: bool = False
+    nfc_diameter_mm: float = Field(25.0, ge=20.0, le=35.0)
+    nfc_icon_mark: bool = True
 
     # Optional backwards-compatible field for legacy callers
     color_scheme: Optional[ColorScheme] = None
@@ -97,6 +100,8 @@ class GenerateRequest(BaseModel):
                 and "map_mode" not in self.model_fields_set
             ):
                 self.map_mode = MapMode.EMERALD_RIVERS
+        if self.nfc_enabled and not self.include_backplate:
+            self.include_backplate = True
         return self
 
 

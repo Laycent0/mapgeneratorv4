@@ -101,6 +101,12 @@ const el = {
   valRoadMm: document.getElementById('val-road-mm'),
   inpMinorPaths: document.getElementById('inp-minor-paths'),
 
+  inpNfcEnabled: document.getElementById('inp-nfc-enabled'),
+  nfcControls: document.getElementById('nfc-controls'),
+  inpNfcIcon: document.getElementById('inp-nfc-icon'),
+  nfcHint: document.getElementById('nfc-hint'),
+  btnNfcInspect: document.getElementById('btn-nfc-inspect'),
+
   physScale: document.getElementById('phys-scale'),
   physTwoStory: document.getElementById('phys-two-story'),
   physStreet: document.getElementById('phys-street'),
@@ -917,6 +923,13 @@ function animate() {
 }
 animate();
 
+function isNfcGhostObject(obj) {
+  if (!obj) return false;
+  const ownName = obj.name || '';
+  const parentName = (obj.parent && obj.parent.name) || '';
+  return ownName.startsWith('NFC_Ghost') || parentName.startsWith('NFC_Ghost');
+}
+
 function applyExplodedState() {
   modelRoot.traverse((obj) => {
     if (!obj.isMesh) return;
@@ -932,6 +945,8 @@ function applyExplodedState() {
       obj.position.z = obj.userData.origZ - 26;
     } else if (name === 'Heart_Pin' || name.startsWith('Heart_Pin')) {
       obj.position.z = obj.userData.origZ + 28;
+    } else if (name === 'NFC_Ghost' || name.startsWith('NFC_Ghost') || isNfcGhostObject(obj)) {
+      obj.position.z = obj.userData.origZ - 39;
     } else {
       obj.position.z = obj.userData.origZ;
     }
@@ -973,10 +988,24 @@ function loadGlbPreview(url) {
       modelRoot = gltf.scene;
       modelRoot.traverse((child) => {
         if (child.isMesh) {
-          child.castShadow = true;
-          child.receiveShadow = true;
-          if (child.material) {
-            child.material.needsUpdate = true;
+          if (isNfcGhostObject(child)) {
+            child.castShadow = false;
+            child.receiveShadow = false;
+            if (child.material) {
+              const mats = Array.isArray(child.material) ? child.material : [child.material];
+              for (const mat of mats) {
+                mat.transparent = true;
+                mat.opacity = 0.65;
+                mat.depthWrite = false;
+                mat.needsUpdate = true;
+              }
+            }
+          } else {
+            child.castShadow = true;
+            child.receiveShadow = true;
+            if (child.material) {
+              child.material.needsUpdate = true;
+            }
           }
         }
       });
@@ -1137,6 +1166,9 @@ function buildPayload() {
     heart_size_mm: Number(el.inpHeartSize.value),
     top_text: el.inpTopText.value,
     bottom_text: el.inpBottomText.value,
+    nfc_enabled: Boolean(el.inpNfcEnabled && el.inpNfcEnabled.checked),
+    nfc_diameter_mm: Number(getSelectedValue('nfc_diameter', '25')),
+    nfc_icon_mark: Boolean(el.inpNfcIcon ? el.inpNfcIcon.checked : true),
   };
 }
 
@@ -1584,9 +1616,57 @@ if (el.swatchesMarker) {
   });
 }
 
+function syncNfcUI() {
+  if (!el.nfcControls || !el.inpNfcEnabled) return;
+  el.nfcControls.classList.toggle('hidden', !el.inpNfcEnabled.checked);
+}
+
 el.inpBackplate.addEventListener('change', () => {
+  if (!el.inpBackplate.checked && el.inpNfcEnabled && el.inpNfcEnabled.checked) {
+    el.inpNfcEnabled.checked = false;
+    syncNfcUI();
+  }
   generatePreview();
 });
+
+if (el.inpNfcEnabled) {
+  el.inpNfcEnabled.addEventListener('change', () => {
+    syncNfcUI();
+    if (el.inpNfcEnabled.checked) {
+      if (el.inpBackplate && !el.inpBackplate.checked) {
+        el.inpBackplate.checked = true;
+      }
+      if (!isMobileViewport()) {
+        state.userOrbited = false;
+        applyCameraPreset('back');
+      }
+    }
+    generatePreview();
+  });
+}
+
+wireSegmentedGroup('nfc-diameter-group', () => {
+  generatePreview();
+});
+
+if (el.inpNfcIcon) {
+  el.inpNfcIcon.addEventListener('change', () => {
+    generatePreview();
+  });
+}
+
+if (el.btnNfcInspect) {
+  el.btnNfcInspect.addEventListener('click', () => {
+    if (isMobileViewport()) {
+      setMobileTab('viewer');
+    }
+    state.exploded = true;
+    if (el.btnCamExplode) el.btnCamExplode.classList.add('active');
+    applyExplodedState();
+    state.userOrbited = false;
+    applyCameraPreset('back');
+  });
+}
 
 el.inpExcludeMarker.addEventListener('change', () => {
   updateLocalAmsPreview();
@@ -1712,6 +1792,13 @@ el.btnBedToggle.addEventListener('click', () => {
 el.btnSnapshot.addEventListener('click', () => {
   const prevBg = scene.background;
   const prevGuideVis = sliceGuideMesh.visible;
+  const hiddenGhosts = [];
+  modelRoot.traverse((obj) => {
+    if (obj.isMesh && isNfcGhostObject(obj) && obj.visible) {
+      hiddenGhosts.push(obj);
+      obj.visible = false;
+    }
+  });
   scene.background = snapshotBgTexture;
   sliceGuideMesh.visible = false;
   wallPlane.visible = !state.showA1Bed && camera.position.z >= 0;
@@ -1719,6 +1806,9 @@ el.btnSnapshot.addEventListener('click', () => {
 
   const dataUrl = renderer.domElement.toDataURL('image/png');
 
+  for (const ghost of hiddenGhosts) {
+    ghost.visible = true;
+  }
   scene.background = prevBg;
   sliceGuideMesh.visible = prevGuideVis;
   renderer.render(scene, camera);
@@ -1751,7 +1841,7 @@ function applyUrlParams() {
   if (!search || search.length <= 1) return false;
 
   const params = new URLSearchParams(search);
-  const supportedKeys = ['top_text', 'bottom_text', 'font', 'palette', 'map_mode', 'marker', 'size', 'address', 'theme'];
+  const supportedKeys = ['top_text', 'bottom_text', 'font', 'palette', 'map_mode', 'marker', 'size', 'address', 'theme', 'nfc'];
   if (!supportedKeys.some((k) => params.has(k))) return false;
 
   const themeParam = (params.get('theme') || '').trim().toLowerCase();
@@ -1828,6 +1918,19 @@ function applyUrlParams() {
     if (winMm) el.inpWindowMm.value = winMm;
   }
 
+  const rawNfc = (params.get('nfc') || '').trim().toLowerCase();
+  if (rawNfc) {
+    let nfcDiam = null;
+    if (rawNfc === '1' || rawNfc === 'true' || rawNfc === 'yes' || rawNfc === '25') nfcDiam = '25';
+    else if (rawNfc === '20') nfcDiam = '20';
+    else if (rawNfc === '30') nfcDiam = '30';
+    if (nfcDiam) {
+      if (el.inpNfcEnabled) el.inpNfcEnabled.checked = true;
+      if (el.inpBackplate) el.inpBackplate.checked = true;
+      setRadioValue('nfc-diameter-group', 'nfc_diameter', nfcDiam);
+    }
+  }
+
   let deferredPreview = false;
   const rawAddress = (params.get('address') || '').trim();
   if (rawAddress) {
@@ -1857,6 +1960,7 @@ function applyUrlParams() {
 // Initial Bootstrap
 // ---------------------------------------------------------------------------
 const deferredBySearch = applyUrlParams();
+syncNfcUI();
 syncSwatchUI();
 updatePhysicsAndBadge();
 

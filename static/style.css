@@ -808,6 +808,73 @@ input[type="range"] {
   color: var(--warn-text);
 }
 
+/* NFC Tag Pocket Block (Card 03) */
+.nfc-block {
+  margin-top: 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nfc-toggle-row {
+  gap: 7px;
+  font-weight: 600;
+}
+
+.nfc-mini-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--brand-green);
+}
+
+.nfc-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-muted);
+  border: 1px solid var(--border);
+}
+
+.nfc-subpanel .segmented {
+  background: var(--bg-input);
+}
+
+html[data-theme="dark"] .nfc-subpanel .seg-btn.active {
+  background: var(--bg-hover);
+  color: var(--text-main);
+}
+
+.nfc-footer-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding-top: 2px;
+}
+
+.nfc-hint {
+  flex: 1 1 168px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.nfc-footer-row .link-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--brand-green);
+  padding: 2px 0;
+}
+
 /* 04. Print Physics Card */
 .physics-grid {
   display: grid;
@@ -2028,6 +2095,48 @@ html[data-theme="dark"] .map-pane {
     height: 18px;
   }
 
+  .nfc-block {
+    padding-top: 11px;
+    gap: 9px;
+  }
+
+  .nfc-mini-icon {
+    width: 17px;
+    height: 17px;
+  }
+
+  .nfc-subpanel {
+    padding: 10px 11px;
+    gap: 10px;
+  }
+
+  .nfc-footer-row {
+    align-items: center;
+    gap: 8px;
+  }
+
+  .nfc-hint {
+    flex: 1 1 100%;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .nfc-footer-row .link-btn {
+    min-height: 34px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: var(--brand-green-soft);
+    font-size: 12px;
+  }
+
+  .nfc-footer-row .link-btn:hover {
+    text-decoration: none;
+  }
+
   .mobile-settings-cta {
     display: block;
     padding: 2px 0 8px;
@@ -2130,5 +2239,14 @@ html[data-theme="dark"] .map-pane {
 
   .font-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .nfc-footer-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .nfc-footer-row .link-btn {
+    width: 100%;
   }
 }

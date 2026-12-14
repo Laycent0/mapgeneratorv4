@@ -56,6 +56,23 @@ def build_preview_glb_bytes(bundle: BuildBundle) -> bytes:
         m.visual = trimesh.visual.TextureVisuals(material=mat)
         scene.add_geometry(m, node_name=part.name, geom_name=part.name)
 
+    if bundle.nfc_enabled:
+        ghost_mesh = trimesh.creation.cylinder(
+            radius=bundle.nfc_diameter_mm * 0.5,
+            height=0.45,
+            sections=48,
+        )
+        ghost_mesh.apply_translation([0.0, 0.0, 0.875])
+        ghost_mat = trimesh.visual.material.PBRMaterial(
+            name="NFC_Ghost",
+            baseColorFactor=[0, 174, 66, 170],
+            roughnessFactor=0.30,
+            metallicFactor=0.15,
+            alphaMode="BLEND",
+        )
+        ghost_mesh.visual = trimesh.visual.TextureVisuals(material=ghost_mat)
+        scene.add_geometry(ghost_mesh, node_name="NFC_Ghost", geom_name="NFC_Ghost")
+
     data = scene.export(file_type="glb")
     return data if isinstance(data, bytes) else bytes(data)
 
@@ -374,6 +391,27 @@ def build_stl_zip_bytes(bundle: BuildBundle, req: GenerateRequest) -> bytes:
                 "5. Повесьте рамку за встроенный задний паз под гвоздик.",
             ]
         )
+        if req.nfc_enabled:
+            slot_d = req.nfc_diameter_mm + 0.8
+            icon_note = (
+                "к выгравированному значку волн NFC на задней стороне рамки!"
+                if req.nfc_icon_mark
+                else "к центру задней стороны крышки рамки!"
+            )
+            guide_lines.extend(
+                [
+                    "",
+                    "--- ВСТРОЕННЫЙ КАРМАН ПОД NFC-МЕТКУ ---",
+                    f"Параметры кармана: метка Ø {req.nfc_diameter_mm:.0f} мм, диаметр посадочного гнезда {slot_d:.1f} мм,",
+                    "глубина кармана 1.6 мм, толщина радиопрозрачной стенки 0.6 мм (3 слоя по 0.20 мм).",
+                    "Поддержки (Supports) и пауза печати НЕ требуются — карман печатается чисто и сразу готов к установке.",
+                    "Пошаговая установка NFC-метки:",
+                    "1. Сначала запишите на NFC-метку нужную ссылку, плейлист, фото или сообщение (например, через приложение NFC Tools).",
+                    "2. Перед закрытием рамки вклейте или вложите NFC-метку в круглый карман на ВНУТРЕННЕЙ стороне",
+                    "   крышки Frame_Backplate (клеевой стороной к тонкой стенке 0.6 мм; внизу бортика есть выемка для удобного извлечения).",
+                    f"3. Для считывания поднесите верхний край iPhone (рядом с камерой) или центр задней панели Android {icon_note}",
+                ]
+            )
         zf.writestr("ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt", "\n".join(guide_lines).encode("utf-8"))
 
     return buf.getvalue()

@@ -37,6 +37,12 @@ CHAMFER_TOP_Z_MM = 9.4  # 12 layers x 0.20 = 2.4 mm 45-deg transition from pocke
 BACK_RABBET_EXTRA_MM = 2.4  # +1.2 mm per side wider than pocket_w for flush backplate
 BACKPLATE_CLEARANCE_TOTAL_MM = 0.50  # 0.25 mm per side clearance inside rabbet
 
+NFC_MEMBRANE_MM = 0.60  # 3 layers x 0.20 mm -> 100% opaque + instant RF read even through thick MagSafe case
+NFC_XY_CLEARANCE_MM = 0.80  # +0.40 mm per side -> drop-in fit for 20/25/30 mm stickers, anti-metal tags, and PVC coins
+NFC_COLLAR_TOP_Z_MM = 2.20  # total pocket depth 1.60 mm (0.60..2.20), leaves >=1.80 mm clearance to Map_Tile in all 5 modes
+NFC_COLLAR_WALL_MM = 2.20  # sturdy retaining collar around pocket
+NFC_ICON_DEPTH_MM = 0.20  # 1-layer debossed contactless waves on outer rear face Z=0.0..0.20 (0.40 mm solid PLA above grooves)
+
 FILAMENT_META: Dict[FilamentColor, Tuple[str, str]] = {
     FilamentColor.BLACK: ("Чёрный PLA", "#18181b"),
     FilamentColor.WHITE: ("Белый PLA", "#f4f4f5"),
@@ -108,6 +114,9 @@ class BuildBundle:
     estimated_time_min: int
     fits_a1_bed: bool
     part_summaries: List[PartSummary]
+    nfc_enabled: bool = False
+    nfc_diameter_mm: float = 25.0
+    nfc_icon_mark: bool = True
 
 
 def _extract_polys(geom: Any) -> List[Polygon]:
@@ -338,13 +347,70 @@ def _build_frame_body(map_window_mm: float, frame_style: FrameStyle) -> trimesh.
     return trimesh.util.concatenate(slabs)
 
 
-def _build_frame_backplate(map_window_mm: float, flange_thickness_mm: float) -> trimesh.Trimesh:
-    """Build flush rear backplate with 0.40 mm elephant-foot chamfer and 4 internal tile spacer pads."""
+def _nfc_icon_2d() -> Polygon | MultiPolygon:
+    """Build 2D contactless NFC waves icon mirrored in X so rear (-Z) view reads left-to-right •)))."""
+    cx, cy = 4.0, 0.0
+    dot = Point(cx, cy).buffer(0.95, quad_segs=24)
+    arcs: List[Polygon] = []
+    angles_rad = np.radians(np.linspace(136.0, 224.0, 25))
+    for radius in (3.2, 5.8, 8.4):
+        pts = [(cx + radius * math.cos(a), cy + radius * math.sin(a)) for a in angles_rad]
+        arcs.append(LineString(pts).buffer(0.45, cap_style="round", quad_segs=12))
+    return unary_union([dot, *arcs])
+
+
+def _build_frame_backplate(
+    map_window_mm: float,
+    flange_thickness_mm: float,
+    nfc_enabled: bool = False,
+    nfc_diameter_mm: float = 25.0,
+    nfc_icon_mark: bool = True,
+) -> trimesh.Trimesh:
+    """Build flush rear backplate with 0.40 mm elephant-foot chamfer, optional NFC pocket, and 4 spacer pads."""
     bp_w = _backplate_width_mm(map_window_mm)
     bp_poly = _rounded_rect(bp_w, bp_w, 0.6, cx=0.0, cy=0.0)
 
-    slabs: List[trimesh.Trimesh] = _extrude_beveled_plate(bp_poly, 1.4)
+    slabs: List[trimesh.Trimesh] = []
 
+    if not nfc_enabled:
+        slabs.extend(_extrude_beveled_plate(bp_poly, 1.4))
+    else:
+        r_pocket = (nfc_diameter_mm + NFC_XY_CLEARANCE_MM) * 0.5
+        nfc_pocket = Point(0.0, 0.0).buffer(r_pocket, quad_segs=48)
+
+        # Slab 1 (Z = 0.0 .. 0.20): 0.40 mm chamfered bottom + optional 1-layer debossed NFC icon
+        p1 = bp_poly.buffer(-0.40, join_style="round")
+        if nfc_icon_mark:
+            p1 = p1.difference(_nfc_icon_2d())
+        m1 = extrude_shapely(p1, 0.0, NFC_ICON_DEPTH_MM)
+        if m1 is not None:
+            slabs.append(m1)
+
+        # Slab 2 (Z = 0.20 .. 0.40): 0.20 mm chamfered solid layer
+        p2 = bp_poly.buffer(-0.20, join_style="round")
+        m2 = extrude_shapely(p2, NFC_ICON_DEPTH_MM, 0.40)
+        if m2 is not None:
+            slabs.append(m2)
+
+        # Slab 3 (Z = 0.40 .. 0.60): full-width solid layer completing 0.60 mm RF membrane
+        m3 = extrude_shapely(bp_poly, 0.40, NFC_MEMBRANE_MM)
+        if m3 is not None:
+            slabs.append(m3)
+
+        # Slab 4 (Z = 0.60 .. 1.40): recessed circular NFC pocket in plate thickness
+        m4 = extrude_shapely(bp_poly.difference(nfc_pocket), NFC_MEMBRANE_MM, 1.40)
+        if m4 is not None:
+            slabs.append(m4)
+
+        # Slab 5 (Z = 1.40 .. 2.20): raised retaining collar with 4.0 mm pry/alignment notch at -Y
+        collar_outer = Point(0.0, 0.0).buffer(r_pocket + NFC_COLLAR_WALL_MM, quad_segs=48)
+        pry_notch = box(-2.0, -(r_pocket + NFC_COLLAR_WALL_MM + 0.5), 2.0, -(r_pocket - 0.5))
+        collar_poly = collar_outer.difference(nfc_pocket).difference(pry_notch)
+        m5 = extrude_shapely(collar_poly, 1.40, NFC_COLLAR_TOP_Z_MM)
+        if m5 is not None:
+            slabs.append(m5)
+
+    # Slab 6 (Z = 1.40 .. pad_top): 4 internal corner tile spacer pads
     pad_top = round(POCKET_STOP_Z_MM - flange_thickness_mm - 0.2, 2)
     if pad_top > 1.4 + 1e-4:
         offset = map_window_mm * 0.42
@@ -776,7 +842,13 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
 
     # 3. Flush Rear Frame Backplate
     if req.include_backplate:
-        bp_mesh = _build_frame_backplate(req.map_window_mm, flange_thickness)
+        bp_mesh = _build_frame_backplate(
+            req.map_window_mm,
+            flange_thickness,
+            nfc_enabled=req.nfc_enabled,
+            nfc_diameter_mm=req.nfc_diameter_mm,
+            nfc_icon_mark=req.nfc_icon_mark,
+        )
         add_part(
             name="Frame_Backplate",
             display_name="Задняя крышка",
@@ -1242,4 +1314,7 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         estimated_time_min=estimated_time_min,
         fits_a1_bed=fits_a1_bed,
         part_summaries=summaries,
+        nfc_enabled=req.nfc_enabled,
+        nfc_diameter_mm=req.nfc_diameter_mm,
+        nfc_icon_mark=req.nfc_icon_mark,
     )

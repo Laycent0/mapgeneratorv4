@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#ffffff" id="meta-theme-color" />
   <title>MapFrame Studio v4 — 3D-генератор архитектурных карт</title>
   <link rel="stylesheet" href="/static/vendor/maplibre-gl.css" />
-  <link rel="stylesheet" href="/static/style.css?v=4.2" />
+  <link rel="stylesheet" href="/static/style.css?v=4.3" />
   <script type="importmap">
     {
       "imports": {
@@ -337,6 +337,49 @@
           <input type="checkbox" id="inp-minor-paths" checked />
           <span>Парковые аллеи и пешеходные дорожки</span>
         </label>
+
+        <div class="nfc-block">
+          <label class="checkbox-row nfc-toggle-row">
+            <input type="checkbox" id="inp-nfc-enabled" />
+            <svg class="nfc-mini-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <circle cx="5.5" cy="10" r="1.4" fill="currentColor" stroke="none"></circle>
+              <path d="M8.8 7.2a4 4 0 0 1 0 5.6"></path>
+              <path d="M11.6 4.9a7.2 7.2 0 0 1 0 10.2"></path>
+              <path d="M14.4 2.7a10.4 10.4 0 0 1 0 14.6"></path>
+            </svg>
+            <span>Место под NFC-метку</span>
+          </label>
+
+          <div id="nfc-controls" class="nfc-subpanel hidden">
+            <div class="field-label">
+              <span>Диаметр NFC-метки (допуск +0.8 мм)</span>
+              <div class="segmented segmented-3" id="nfc-diameter-group">
+                <label class="seg-btn">
+                  <input type="radio" name="nfc_diameter" value="20" />
+                  <span>20 мм</span>
+                </label>
+                <label class="seg-btn active">
+                  <input type="radio" name="nfc_diameter" value="25" checked />
+                  <span>25 мм</span>
+                </label>
+                <label class="seg-btn">
+                  <input type="radio" name="nfc_diameter" value="30" />
+                  <span>30 мм</span>
+                </label>
+              </div>
+            </div>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="inp-nfc-icon" checked />
+              <span>Значок NFC снаружи (куда приложить)</span>
+            </label>
+
+            <div class="nfc-footer-row">
+              <span id="nfc-hint" class="nfc-hint">Скрытый карман в крышке (стенка 0.6 мм) — читается через чехол, наклейку не видно.</span>
+              <button id="btn-nfc-inspect" class="link-btn" type="button">Показать сзади →</button>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- 04. Print Physics (Mini Skyline style) -->
@@ -582,6 +625,6 @@
     </button>
   </nav>
 
-  <script type="module" src="/static/app.js?v=4.2"></script>
+  <script type="module" src="/static/app.js?v=4.3"></script>
 </body>
 </html>
