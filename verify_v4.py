@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Set
 
 import numpy as np
+import trimesh
 
 # Ensure map3d_studio_v4 is importable
 V4_DIR = Path(__file__).resolve().parent
@@ -24,14 +25,23 @@ sys.path.insert(0, str(V4_DIR))
 
 from fastapi.testclient import TestClient
 
-from app.export_3mf import build_3mf_bytes, build_preview_glb_bytes, build_stl_zip_bytes
+from app.export_3mf import (
+    _compute_plate_transforms,
+    build_3mf_bytes,
+    build_preview_glb_bytes,
+    build_stl_zip_bytes,
+)
 from app.geo_processor import process_map_region
 from app.main import app
 from app.mesh_builder import (
     FILAMENT_META,
+    FRAME_DEPTH_MM,
     NFC_COLLAR_TOP_Z_MM,
     NFC_COLLAR_WALL_MM,
+    NFC_FRONT_PLATE_THICK_MM,
+    NFC_FRONT_RABBET_Z0_MM,
     NFC_XY_CLEARANCE_MM,
+    TEXT_HEIGHT_MM,
     _backplate_width_mm,
     build_all_meshes,
 )
@@ -42,6 +52,7 @@ from app.models import (
     GenerateRequest,
     MapMode,
     MarkerStyle,
+    NfcPlacement,
     PreviewStats,
 )
 
@@ -631,24 +642,253 @@ def _parse_glb_json(glb_bytes: bytes) -> Dict[str, Any]:
     return json.loads(glb_bytes[20 : 20 + chunk_len].decode("utf-8"))
 
 
+def _check_all_in_one_bed_non_overlap(bundle, label: str) -> None:
+    """Verify all assemblies placed on the all-in-one plate have zero XY bounding-box overlap."""
+    transforms = _compute_plate_transforms(bundle)
+    asm_boxes: Dict[str, tuple] = {}
+    for part in bundle.parts:
+        tx, ty, _ = transforms[part.assembly]
+        b = part.mesh.bounds
+        x0, y0 = float(b[0][0]) + tx, float(b[0][1]) + ty
+        x1, y1 = float(b[1][0]) + tx, float(b[1][1]) + ty
+        if part.assembly not in asm_boxes:
+            asm_boxes[part.assembly] = (x0, y0, x1, y1)
+        else:
+            ox0, oy0, ox1, oy1 = asm_boxes[part.assembly]
+            asm_boxes[part.assembly] = (min(ox0, x0), min(oy0, y0), max(ox1, x1), max(oy1, y1))
+
+    keys = list(asm_boxes.keys())
+    for i in range(len(keys)):
+        for j in range(i + 1, len(keys)):
+            a, b_key = keys[i], keys[j]
+            ax0, ay0, ax1, ay1 = asm_boxes[a]
+            bx0, by0, bx1, by1 = asm_boxes[b_key]
+            overlap_x = min(ax1, bx1) - max(ax0, bx0)
+            overlap_y = min(ay1, by1) - max(ay0, by0)
+            assert not (overlap_x > 0.0 and overlap_y > 0.0), (
+                f"{label}: bed overlap between {a} {asm_boxes[a]} and {b_key} {asm_boxes[b_key]}"
+            )
+
+
 def check_8_nfc_pocket_watertight_and_clearances() -> str:
     loc = LOCATIONS["spb"]
 
-    # 1. Auto-enable include_backplate when nfc_enabled=True and include_backplate=False
-    req_auto = GenerateRequest(
+    # 1. Default placement is FRONT; validator only forces include_backplate in BACK mode
+    req_default = GenerateRequest(
         center_lat=loc["center_lat"],
         center_lon=loc["center_lon"],
         capture_size_m=loc["capture_size_m"],
         nfc_enabled=True,
         include_backplate=False,
     )
-    assert req_auto.include_backplate is True, (
-        "nfc_enabled=True with include_backplate=False did not auto-enable include_backplate"
+    assert req_default.nfc_placement == NfcPlacement.FRONT, (
+        f"Expected default nfc_placement=FRONT, got {req_default.nfc_placement}"
+    )
+    assert req_default.include_backplate is False, (
+        "nfc_placement=FRONT should NOT force include_backplate=True"
     )
 
-    # 2. Matrix check across diameters (20, 25, 30), icon mark (True/False),
-    #    windows (90, 110, 130), and modes (PARKS_BLUE_WATER flange=2.8, CLASSIC_BW flange=2.0)
-    matrix_cases = [
+    req_back_auto = GenerateRequest(
+        center_lat=loc["center_lat"],
+        center_lon=loc["center_lon"],
+        capture_size_m=loc["capture_size_m"],
+        nfc_enabled=True,
+        nfc_placement=NfcPlacement.BACK,
+        include_backplate=False,
+    )
+    assert req_back_auto.include_backplate is True, (
+        "nfc_placement=BACK with include_backplate=False did not auto-enable include_backplate"
+    )
+
+    # 2. FRONT NFC (default!) matrix across diameters (20/25/30), styles (GALLERY/SYMMETRIC),
+    #    icon mark (True/False), and windows (90/110/130)
+    front_cases = [
+        (20.0, FrameStyle.GALLERY_MINIMAL, True, 90.0),
+        (25.0, FrameStyle.GALLERY_MINIMAL, True, 110.0),
+        (25.0, FrameStyle.GALLERY_MINIMAL, False, 110.0),
+        (30.0, FrameStyle.GALLERY_MINIMAL, True, 130.0),
+        (20.0, FrameStyle.SYMMETRIC_MINIMAL, False, 90.0),
+        (25.0, FrameStyle.SYMMETRIC_MINIMAL, True, 110.0),
+        (30.0, FrameStyle.SYMMETRIC_MINIMAL, True, 130.0),
+    ]
+
+    for diam, fstyle, icon_mark, win_mm in front_cases:
+        req = GenerateRequest(
+            center_lat=loc["center_lat"],
+            center_lon=loc["center_lon"],
+            capture_size_m=loc["capture_size_m"],
+            map_window_mm=win_mm,
+            frame_style=fstyle,
+            map_mode=MapMode.CLASSIC_BW,
+            include_backplate=True,
+            nfc_enabled=True,
+            nfc_placement=NfcPlacement.FRONT,
+            nfc_diameter_mm=diam,
+            nfc_icon_mark=icon_mark,
+        )
+        bundle = build_all_meshes(req, get_map_2d(req))
+        label = f"NFC_FRONT(d={diam},{fstyle.value},icon={icon_mark},w={win_mm})"
+
+        assert bundle.nfc_placement == "front"
+        assert bundle.nfc_front_yc_mm < -(win_mm * 0.5), f"{label}: invalid nfc_front_yc_mm"
+        assert all(p.name != "NFC_Ghost" for p in bundle.parts), (
+            f"{label}: NFC_Ghost must NEVER appear in bundle.parts"
+        )
+
+        for part in bundle.parts:
+            assert_mesh_valid(part.mesh, f"{label}/{part.name}")
+            assert part.extruder_slot in (1, 2, 3, 4), (
+                f"{label}/{part.name}: invalid slot {part.extruder_slot}"
+            )
+
+        parts_by_name = {p.name: p for p in bundle.parts}
+        assert "Frame_Body" in parts_by_name
+        assert "Frame_NFC_Plate" in parts_by_name, f"{label}: missing Frame_NFC_Plate"
+        assert "Frame_NFC_Text" in parts_by_name, f"{label}: missing Frame_NFC_Text"
+
+        if fstyle == FrameStyle.GALLERY_MINIMAL:
+            assert "Frame_Text" not in parts_by_name, (
+                f"{label}: GALLERY_MINIMAL front NFC should put all text on Frame_NFC_Text (0 frame swaps)"
+            )
+        else:
+            assert "Frame_Text" in parts_by_name, (
+                f"{label}: SYMMETRIC_MINIMAL front NFC must keep top bezel Frame_Text"
+            )
+
+        plate = parts_by_name["Frame_NFC_Plate"]
+        ptext = parts_by_name["Frame_NFC_Text"]
+
+        # Verify flush plate geometry: local Z=0..0.80, preview_offset=(0,0,17.2) -> assembled Z=17.20..18.00
+        assert plate.preview_offset == (0.0, 0.0, NFC_FRONT_RABBET_Z0_MM), (
+            f"{label}: Frame_NFC_Plate preview_offset={plate.preview_offset} != (0,0,{NFC_FRONT_RABBET_Z0_MM})"
+        )
+        p_z0, p_z1 = float(plate.mesh.bounds[0][2]), float(plate.mesh.bounds[1][2])
+        assert abs(p_z0 - 0.0) < 0.01 and abs(p_z1 - NFC_FRONT_PLATE_THICK_MM) < 0.01, (
+            f"{label}: Frame_NFC_Plate local Z=[{p_z0:.3f},{p_z1:.3f}] != [0.00,{NFC_FRONT_PLATE_THICK_MM}]"
+        )
+        asm_p_z0 = p_z0 + plate.preview_offset[2]
+        asm_p_z1 = p_z1 + plate.preview_offset[2]
+        assert abs(asm_p_z0 - 17.20) < 0.01 and abs(asm_p_z1 - FRAME_DEPTH_MM) < 0.01, (
+            f"{label}: Frame_NFC_Plate assembled Z=[{asm_p_z0:.2f},{asm_p_z1:.2f}] != [17.20,18.00]"
+        )
+
+        # Verify plate text sits at local Z=0.80..1.60 -> assembled Z=18.00..18.80
+        assert ptext.preview_offset == (0.0, 0.0, NFC_FRONT_RABBET_Z0_MM), (
+            f"{label}: Frame_NFC_Text preview_offset={ptext.preview_offset}"
+        )
+        t_z0, t_z1 = float(ptext.mesh.bounds[0][2]), float(ptext.mesh.bounds[1][2])
+        assert abs(t_z0 - NFC_FRONT_PLATE_THICK_MM) < 0.01 and abs(
+            t_z1 - (NFC_FRONT_PLATE_THICK_MM + TEXT_HEIGHT_MM)
+        ) < 0.01, f"{label}: Frame_NFC_Text local Z=[{t_z0:.3f},{t_z1:.3f}] != [0.80,1.60]"
+        asm_t_z0 = t_z0 + ptext.preview_offset[2]
+        asm_t_z1 = t_z1 + ptext.preview_offset[2]
+        assert abs(asm_t_z0 - 18.00) < 0.01 and abs(asm_t_z1 - 18.80) < 0.01, (
+            f"{label}: Frame_NFC_Text assembled Z=[{asm_t_z0:.2f},{asm_t_z1:.2f}] != [18.00,18.80]"
+        )
+
+        # Verify backplate stays clean flat (no rear NFC collar at center) in front NFC mode
+        bp_f = parts_by_name["Frame_Backplate"]
+        bp_center_verts = bp_f.mesh.vertices[
+            np.hypot(bp_f.mesh.vertices[:, 0], bp_f.mesh.vertices[:, 1]) <= 20.0
+        ]
+        assert len(bp_center_verts) == 0, (
+            f"{label}: Backplate should have zero center NFC collar/pocket vertices in front mode "
+            f"(got {len(bp_center_verts)})"
+        )
+
+        # Verify all-in-one plate layout has zero overlap
+        _check_all_in_one_bed_non_overlap(bundle, label)
+
+    # 3. FRONT NFC GLB preview, .3MF, and _PACK.zip checks (6-color worst case!)
+    req_front_on = GenerateRequest(
+        center_lat=loc["center_lat"],
+        center_lon=loc["center_lon"],
+        capture_size_m=loc["capture_size_m"],
+        map_mode=MapMode.PARKS_BLUE_WATER,
+        frame_color=FilamentColor.BROWN,
+        marker_color=FilamentColor.RED,
+        nfc_enabled=True,
+        nfc_placement=NfcPlacement.FRONT,
+        nfc_diameter_mm=25.0,
+        nfc_icon_mark=True,
+    )
+    bundle_front_on = build_all_meshes(req_front_on, get_map_2d(req_front_on))
+    glb_front_on = build_preview_glb_bytes(bundle_front_on)
+    gltf_front_on = _parse_glb_json(glb_front_on)
+    nodes_front_on = {n.get("name") for n in gltf_front_on.get("nodes", [])}
+    assert "NFC_Ghost" in nodes_front_on, (
+        f"NFC_Ghost missing from front-NFC GLB nodes: {nodes_front_on}"
+    )
+
+    scene_front = trimesh.load(io.BytesIO(glb_front_on), file_type="glb")
+    ghost_front = scene_front.geometry["NFC_Ghost"]
+    gf_z0, gf_z1 = float(ghost_front.bounds[0][2]), float(ghost_front.bounds[1][2])
+    gf_yc = float(ghost_front.centroid[1])
+    assert abs(gf_z0 - 16.05) < 0.02 and abs(gf_z1 - 16.50) < 0.02, (
+        f"Front NFC_Ghost Z bounds [{gf_z0:.3f},{gf_z1:.3f}] != [16.05,16.50]"
+    )
+    assert abs(gf_yc - bundle_front_on.nfc_front_yc_mm) < 0.05, (
+        f"Front NFC_Ghost Y={gf_yc:.2f} != nfc_front_yc_mm={bundle_front_on.nfc_front_yc_mm:.2f}"
+    )
+
+    req_off = GenerateRequest(
+        center_lat=loc["center_lat"],
+        center_lon=loc["center_lon"],
+        capture_size_m=loc["capture_size_m"],
+        map_mode=MapMode.CLASSIC_BW,
+        nfc_enabled=False,
+    )
+    bundle_off = build_all_meshes(req_off, get_map_2d(req_off))
+    glb_off = build_preview_glb_bytes(bundle_off)
+    gltf_off = _parse_glb_json(glb_off)
+    nodes_off = {n.get("name") for n in gltf_off.get("nodes", [])}
+    assert "NFC_Ghost" not in nodes_off, (
+        f"NFC_Ghost unexpectedly present in GLB when nfc_enabled=False: {nodes_off}"
+    )
+
+    # Front .3MF and _PACK.zip checks
+    threemf_front = build_3mf_bytes(bundle_front_on)
+    exts_front = _extract_3mf_extruders(threemf_front, "nfc_front.3mf")
+    with zipfile.ZipFile(io.BytesIO(threemf_front), "r") as zf:
+        for nm in zf.namelist():
+            txt = zf.read(nm).decode("utf-8", errors="ignore")
+            assert "NFC_Ghost" not in txt, f"NFC_Ghost leaked into front 3MF ({nm})"
+        model_xml = zf.read("3D/3dmodel.model").decode("utf-8")
+        assert 'name="NFC_Nameplate"' in model_xml, "Missing NFC_Nameplate assembly in front 3MF"
+
+    pack_front = build_stl_zip_bytes(bundle_front_on, req_front_on)
+    found_plate4 = False
+    found_front_guide = False
+    with zipfile.ZipFile(io.BytesIO(pack_front), "r") as zf:
+        for nm in zf.namelist():
+            assert "NFC_Ghost" not in nm, f"NFC_Ghost leaked into front ZIP filename: {nm}"
+            raw = zf.read(nm)
+            if nm == "04_Плашка_NFC.3mf":
+                found_plate4 = True
+            if nm.lower().endswith(".3mf"):
+                _extract_3mf_extruders(raw, f"nfc_front_pack/{nm}")
+                with zipfile.ZipFile(io.BytesIO(raw), "r") as inner_zf:
+                    for inm in inner_zf.namelist():
+                        assert "NFC_Ghost" not in inner_zf.read(inm).decode("utf-8", errors="ignore"), (
+                            f"NFC_Ghost leaked into {nm}/{inm}"
+                        )
+            elif nm == "ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt":
+                found_front_guide = True
+                guide = raw.decode("utf-8")
+                assert "04_Плашка_NFC.3mf" in guide, "Missing 04_Плашка_NFC.3mf in front NFC guide"
+                assert "0.8 мм" in guide, "Missing 0.8 мм RF wall note in front NFC guide"
+                assert "ЛИЦЕВОЙ" in guide, "Missing front-side scan note in front NFC guide"
+                assert "Ø 25 мм" in guide, "Missing NFC diameter in front NFC guide"
+                assert "25.8 мм" in guide, "Missing NFC slot diameter in front NFC guide"
+                assert "NFC Tools" in guide, "Missing NFC Tools instruction in front NFC guide"
+                low_guide = guide.lower()
+                for bad in FORBIDDEN_SUBSTRINGS:
+                    assert bad not in low_guide, f"Forbidden string '{bad}' in front NFC guide"
+    assert found_plate4, "Missing 04_Плашка_NFC.3mf in front NFC PACK.zip"
+    assert found_front_guide, "Missing ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt in front NFC PACK.zip"
+
+    # 4. BACK NFC (secondary mode) matrix: watertightness, exact chamfer, >= 1.80 mm clearance
+    back_cases = [
         (20.0, True, 90.0, MapMode.PARKS_BLUE_WATER),
         (25.0, True, 110.0, MapMode.PARKS_BLUE_WATER),
         (25.0, False, 110.0, MapMode.CLASSIC_BW),
@@ -658,7 +898,7 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
     ]
 
     min_clearance = 999.0
-    for diam, icon_mark, win_mm, mode in matrix_cases:
+    for diam, icon_mark, win_mm, mode in back_cases:
         req = GenerateRequest(
             center_lat=loc["center_lat"],
             center_lon=loc["center_lon"],
@@ -667,11 +907,12 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
             map_mode=mode,
             include_backplate=True,
             nfc_enabled=True,
+            nfc_placement=NfcPlacement.BACK,
             nfc_diameter_mm=diam,
             nfc_icon_mark=icon_mark,
         )
         bundle = build_all_meshes(req, get_map_2d(req))
-        label = f"NFC(d={diam},icon={icon_mark},w={win_mm},{mode.value})"
+        label = f"NFC_BACK(d={diam},icon={icon_mark},w={win_mm},{mode.value})"
 
         bp = next((p for p in bundle.parts if p.name == "Frame_Backplate"), None)
         assert bp is not None, f"{label}: missing Frame_Backplate"
@@ -679,8 +920,10 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
         assert all(p.name != "NFC_Ghost" for p in bundle.parts), (
             f"{label}: NFC_Ghost must NEVER appear in bundle.parts"
         )
+        assert all(p.assembly != "nfc_plate" for p in bundle.parts), (
+            f"{label}: nfc_plate must not appear in BACK mode"
+        )
 
-        # Verify outer XY extents and Z=0 chamfer remain exact
         expected_bp_w = _backplate_width_mm(win_mm)
         if abs(win_mm - 110.0) < 1e-4:
             assert abs(expected_bp_w - 116.74) < 0.01
@@ -698,7 +941,6 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
             f"{label}: Z=0 chamfer {chamfer_x:.2f}x{chamfer_y:.2f} != {expected_chamfer:.2f}"
         )
 
-        # Verify collar top Z (2.20 mm) and vertical clearance >= 1.80 mm below Map_Tile bottom
         r_collar_outer = (diam + NFC_XY_CLEARANCE_MM) * 0.5 + NFC_COLLAR_WALL_MM
         verts = bp.mesh.vertices
         radii = np.hypot(verts[:, 0], verts[:, 1])
@@ -719,8 +961,8 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
         )
         min_clearance = min(min_clearance, clearance)
 
-    # 3. Preview GLB contains NFC_Ghost when nfc_enabled=True and excludes it when False
-    req_on = GenerateRequest(
+    # Back NFC GLB + ZIP guide check
+    req_back_on = GenerateRequest(
         center_lat=loc["center_lat"],
         center_lon=loc["center_lon"],
         capture_size_m=loc["capture_size_m"],
@@ -728,70 +970,30 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
         frame_color=FilamentColor.BROWN,
         marker_color=FilamentColor.RED,
         nfc_enabled=True,
+        nfc_placement=NfcPlacement.BACK,
         nfc_diameter_mm=25.0,
         nfc_icon_mark=True,
     )
-    bundle_on = build_all_meshes(req_on, get_map_2d(req_on))
-    glb_on = build_preview_glb_bytes(bundle_on)
-    gltf_on = _parse_glb_json(glb_on)
-    nodes_on = {n.get("name") for n in gltf_on.get("nodes", [])}
-    assert "NFC_Ghost" in nodes_on, f"NFC_Ghost missing from GLB nodes when nfc_enabled=True: {nodes_on}"
-
-    req_off = GenerateRequest(
-        center_lat=loc["center_lat"],
-        center_lon=loc["center_lon"],
-        capture_size_m=loc["capture_size_m"],
-        map_mode=MapMode.CLASSIC_BW,
-        nfc_enabled=False,
-    )
-    bundle_off = build_all_meshes(req_off, get_map_2d(req_off))
-    glb_off = build_preview_glb_bytes(bundle_off)
-    gltf_off = _parse_glb_json(glb_off)
-    nodes_off = {n.get("name") for n in gltf_off.get("nodes", [])}
-    assert "NFC_Ghost" not in nodes_off, (
-        f"NFC_Ghost unexpectedly present in GLB when nfc_enabled=False: {nodes_off}"
+    bundle_back_on = build_all_meshes(req_back_on, get_map_2d(req_back_on))
+    glb_back_on = build_preview_glb_bytes(bundle_back_on)
+    scene_back = trimesh.load(io.BytesIO(glb_back_on), file_type="glb")
+    ghost_back = scene_back.geometry["NFC_Ghost"]
+    gb_z0, gb_z1 = float(ghost_back.bounds[0][2]), float(ghost_back.bounds[1][2])
+    assert abs(gb_z0 - 0.65) < 0.02 and abs(gb_z1 - 1.10) < 0.02, (
+        f"Back NFC_Ghost Z bounds [{gb_z0:.3f},{gb_z1:.3f}] != [0.65,1.10]"
     )
 
-    # 4. .3mf and _PACK.zip NEVER contain NFC_Ghost, use strictly extruders 1..4,
-    #    and guide includes Russian NFC instructions when nfc_enabled=True
-    threemf_on = build_3mf_bytes(bundle_on)
-    exts_on = _extract_3mf_extruders(threemf_on, "nfc_enabled.3mf")
-    with zipfile.ZipFile(io.BytesIO(threemf_on), "r") as zf:
-        for nm in zf.namelist():
-            txt = zf.read(nm).decode("utf-8", errors="ignore")
-            assert "NFC_Ghost" not in txt, f"NFC_Ghost leaked into 3MF ({nm})"
-
-    pack_on = build_stl_zip_bytes(bundle_on, req_on)
-    found_guide = False
-    with zipfile.ZipFile(io.BytesIO(pack_on), "r") as zf:
-        for nm in zf.namelist():
-            assert "NFC_Ghost" not in nm, f"NFC_Ghost leaked into ZIP filename: {nm}"
-            raw = zf.read(nm)
-            if nm.lower().endswith(".3mf"):
-                _extract_3mf_extruders(raw, f"nfc_pack/{nm}")
-                with zipfile.ZipFile(io.BytesIO(raw), "r") as inner_zf:
-                    for inm in inner_zf.namelist():
-                        assert "NFC_Ghost" not in inner_zf.read(inm).decode("utf-8", errors="ignore"), (
-                            f"NFC_Ghost leaked into {nm}/{inm}"
-                        )
-            elif nm == "ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt":
-                found_guide = True
-                guide = raw.decode("utf-8")
-                assert "NFC" in guide, "Missing NFC section in print guide"
-                assert "Ø 25 мм" in guide, "Missing NFC tag diameter in print guide"
-                assert "25.8 мм" in guide, "Missing NFC slot diameter in print guide"
-                assert "0.6 мм" in guide, "Missing 0.6 mm RF membrane note in print guide"
-                assert "Frame_Backplate" in guide, "Missing Frame_Backplate mention in NFC guide"
-                assert "NFC Tools" in guide, "Missing NFC Tools instruction in print guide"
-                low_guide = guide.lower()
-                for bad in FORBIDDEN_SUBSTRINGS:
-                    assert bad not in low_guide, f"Forbidden string '{bad}' in NFC print guide"
-    assert found_guide, "Missing ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt in NFC PACK.zip"
+    pack_back = build_stl_zip_bytes(bundle_back_on, req_back_on)
+    with zipfile.ZipFile(io.BytesIO(pack_back), "r") as zf:
+        names_back = zf.namelist()
+        assert "04_Плашка_NFC.3mf" not in names_back, "04_Плашка_NFC.3mf must NOT be in BACK ZIP"
+        guide_back = zf.read("ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt").decode("utf-8")
+        assert "0.6 мм" in guide_back and "Frame_Backplate" in guide_back
 
     return (
-        f"All {len(matrix_cases)} NFC matrix cases watertight; auto-backplate OK; "
-        f"min vertical clearance={min_clearance:.2f} mm (>=1.80 mm); "
-        f"GLB NFC_Ghost toggled cleanly; 3MF/ZIP clean (extruders={sorted(exts_on)}) & Russian NFC guide verified"
+        f"FRONT ({len(front_cases)} cases: flush 0.80mm plate Z=17.2..18.0, text Z=18.0..18.8, "
+        f"04_Плашка_NFC.3mf, GLB Ghost Z=16.05..16.50, extruders={sorted(exts_front)}) + "
+        f"BACK ({len(back_cases)} cases: watertight, auto-backplate, min clearance={min_clearance:.2f} mm) PASS"
     )
 
 

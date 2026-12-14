@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#ffffff" id="meta-theme-color" />
   <title>MapFrame Studio v4 — 3D-генератор архитектурных карт</title>
   <link rel="stylesheet" href="/static/vendor/maplibre-gl.css" />
-  <link rel="stylesheet" href="/static/style.css?v=4.3" />
+  <link rel="stylesheet" href="/static/style.css?v=4.4" />
   <script type="importmap">
     {
       "imports": {
@@ -352,6 +352,20 @@
 
           <div id="nfc-controls" class="nfc-subpanel hidden">
             <div class="field-label">
+              <span>Сторона сканирования</span>
+              <div class="segmented" id="nfc-placement-group">
+                <label class="seg-btn active">
+                  <input type="radio" name="nfc_placement" value="front" checked />
+                  <span>Спереди (подиум)</span>
+                </label>
+                <label class="seg-btn">
+                  <input type="radio" name="nfc_placement" value="back" />
+                  <span>Сзади (крышка)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field-label">
               <span>Диаметр NFC-метки (допуск +0.8 мм)</span>
               <div class="segmented segmented-3" id="nfc-diameter-group">
                 <label class="seg-btn">
@@ -371,12 +385,12 @@
 
             <label class="checkbox-row">
               <input type="checkbox" id="inp-nfc-icon" checked />
-              <span>Значок NFC снаружи (куда приложить)</span>
+              <span>Значок NFC на корпусе (куда приложить)</span>
             </label>
 
             <div class="nfc-footer-row">
-              <span id="nfc-hint" class="nfc-hint">Скрытый карман в крышке (стенка 0.6 мм) — читается через чехол, наклейку не видно.</span>
-              <button id="btn-nfc-inspect" class="link-btn" type="button">Показать сзади →</button>
+              <span id="nfc-hint" class="nfc-hint">Карман спереди под плашкой с текстом (0.8 мм) — мгновенное считывание со стороны сердца, без поддержек.</span>
+              <button id="btn-nfc-inspect" class="link-btn" type="button">Показать слот в 3D →</button>
             </div>
           </div>
         </div>
@@ -625,6 +639,6 @@
     </button>
   </nav>
 
-  <script type="module" src="/static/app.js?v=4.3"></script>
+  <script type="module" src="/static/app.js?v=4.4"></script>
 </body>
 </html>

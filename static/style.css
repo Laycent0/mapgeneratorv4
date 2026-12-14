@@ -844,6 +844,17 @@ input[type="range"] {
   background: var(--bg-input);
 }
 
+#nfc-placement-group .seg-btn {
+  padding: 4px 4px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+#nfc-placement-group .seg-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 html[data-theme="dark"] .nfc-subpanel .seg-btn.active {
   background: var(--bg-hover);
   color: var(--text-main);
@@ -2110,6 +2121,13 @@ html[data-theme="dark"] .map-pane {
     gap: 10px;
   }
 
+  #nfc-placement-group .seg-btn {
+    min-height: 36px;
+    padding: 6px 5px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
   .nfc-footer-row {
     align-items: center;
     gap: 8px;
@@ -2248,5 +2266,10 @@ html[data-theme="dark"] .map-pane {
 
   .nfc-footer-row .link-btn {
     width: 100%;
+  }
+
+  #nfc-placement-group .seg-btn {
+    padding: 6px 3px;
+    font-size: 10.8px;
   }
 }

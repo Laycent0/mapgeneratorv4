@@ -23,6 +23,7 @@ from .models import (
     GenerateRequest,
     MapMode,
     MarkerStyle,
+    NfcPlacement,
     PartSummary,
 )
 from .text_3d import render_text_polygons, resolve_subtitle_font
@@ -42,6 +43,12 @@ NFC_XY_CLEARANCE_MM = 0.80  # +0.40 mm per side -> drop-in fit for 20/25/30 mm s
 NFC_COLLAR_TOP_Z_MM = 2.20  # total pocket depth 1.60 mm (0.60..2.20), leaves >=1.80 mm clearance to Map_Tile in all 5 modes
 NFC_COLLAR_WALL_MM = 2.20  # sturdy retaining collar around pocket
 NFC_ICON_DEPTH_MM = 0.20  # 1-layer debossed contactless waves on outer rear face Z=0.0..0.20 (0.40 mm solid PLA above grooves)
+
+NFC_FRONT_PLATE_THICK_MM = 0.80  # 4 layers x 0.20 mm -> flush with Z=18.0, 0.80 mm RF wall
+NFC_FRONT_POCKET_DEPTH_MM = 1.20  # Z = 16.0..17.2 mm -> fits 0.3 mm sticker, 0.8 mm anti-metal, 1.0 mm PVC coin
+NFC_FRONT_RABBET_Z0_MM = round(FRAME_DEPTH_MM - NFC_FRONT_PLATE_THICK_MM, 2)  # 17.20 mm
+NFC_FRONT_POCKET_Z0_MM = round(NFC_FRONT_RABBET_Z0_MM - NFC_FRONT_POCKET_DEPTH_MM, 2)  # 16.00 mm
+NFC_FRONT_PLATE_CLEARANCE_MM = 0.22  # per side -> 0.44 mm total drop-in gap
 
 FILAMENT_META: Dict[FilamentColor, Tuple[str, str]] = {
     FilamentColor.BLACK: ("Чёрный PLA", "#18181b"),
@@ -63,7 +70,10 @@ _BASE_PREFERRED_SLOT: Dict[FilamentColor, int] = {
 
 
 def _frame_dims(
-    map_window_mm: float, frame_style: FrameStyle
+    map_window_mm: float,
+    frame_style: FrameStyle,
+    nfc_front: bool = False,
+    nfc_diameter_mm: float = 25.0,
 ) -> Tuple[float, float, float, float, float, float]:
     """Return (side_bezel, top_bezel, bottom_bezel, w_out, h_out, cy_frame)."""
     if frame_style == FrameStyle.SYMMETRIC_MINIMAL:
@@ -72,10 +82,25 @@ def _frame_dims(
     else:
         # GALLERY_MINIMAL: 110 + 16 = 126.0 x 110 + 34 = 144.0 x 18.0 mm
         side, top, bottom = 8.0, 10.0, 24.0
+    if nfc_front:
+        bottom = max(bottom, round(nfc_diameter_mm + 6.0, 1))
     w_out = map_window_mm + side * 2.0
     h_out = map_window_mm + top + bottom
     cy_frame = (top - bottom) * 0.5
     return side, top, bottom, w_out, h_out, cy_frame
+
+
+def _nfc_front_podium_metrics(
+    map_window_mm: float,
+    bottom_bezel: float,
+    nfc_diameter_mm: float,
+) -> Tuple[float, float, float, float]:
+    """Return (y_c, w_rabbet, h_rabbet, r_pocket) for front bottom-podium NFC nameplate."""
+    y_c = -(map_window_mm * 0.5) - (bottom_bezel * 0.5)
+    w_rabbet = map_window_mm
+    h_rabbet = round(nfc_diameter_mm + 2.20, 2)
+    r_pocket = (nfc_diameter_mm + NFC_XY_CLEARANCE_MM) * 0.5
+    return y_c, w_rabbet, h_rabbet, r_pocket
 
 
 def _backplate_width_mm(map_window_mm: float) -> float:
@@ -93,7 +118,7 @@ class BuiltPart:
     filament_name: str
     filament_color: FilamentColor
     extruder_slot: int  # strictly 1..4 for AMS Lite
-    assembly: str  # "frame" | "backplate" | "map" | "heart"
+    assembly: str  # "frame" | "backplate" | "nfc_plate" | "map" | "heart"
     infill_density_factor: float
     preview_offset: Tuple[float, float, float]
 
@@ -115,8 +140,10 @@ class BuildBundle:
     fits_a1_bed: bool
     part_summaries: List[PartSummary]
     nfc_enabled: bool = False
+    nfc_placement: str = "front"
     nfc_diameter_mm: float = 25.0
     nfc_icon_mark: bool = True
+    nfc_front_yc_mm: float = 0.0
 
 
 def _extract_polys(geom: Any) -> List[Polygon]:
@@ -258,10 +285,17 @@ def _extrude_beveled_plate(tile_poly: Polygon, z_top: float) -> List[trimesh.Tri
     return slabs
 
 
-def _build_frame_body(map_window_mm: float, frame_style: FrameStyle) -> trimesh.Trimesh:
-    """Build sleek 18 mm minimalist gallery frame with 2-stepped labyrinth rabbet, glue wells & nail slot."""
+def _build_frame_body(
+    map_window_mm: float,
+    frame_style: FrameStyle,
+    nfc_front: bool = False,
+    nfc_diameter_mm: float = 25.0,
+) -> trimesh.Trimesh:
+    """Build sleek 18 mm minimalist gallery frame with 2-stepped labyrinth rabbet, glue wells, nail slot & optional front NFC podium."""
     w_win = map_window_mm
-    _, _, _, w_out, h_out, cy_frame = _frame_dims(w_win, frame_style)
+    _, _, bottom_b, w_out, h_out, cy_frame = _frame_dims(
+        w_win, frame_style, nfc_front=nfc_front, nfc_diameter_mm=nfc_diameter_mm
+    )
     pocket_w = w_win + (FLANGE_WIDTH_MM + POCKET_CLEARANCE_MM) * 2.0
     back_rabbet_w = pocket_w + BACK_RABBET_EXTRA_MM
     half_p = pocket_w * 0.5
@@ -341,9 +375,65 @@ def _build_frame_body(map_window_mm: float, frame_style: FrameStyle) -> trimesh.
         add_slab(outer.difference(hole), z_c, round(z_c + LAYER_H, 2))
         z_c = round(z_c + LAYER_H, 2)
 
-    # 8. Z = 9.4 .. 18.0: front shadowbox walls
-    add_slab(outer.difference(front_opening), CHAMFER_TOP_Z_MM, FRAME_DEPTH_MM)
+    # 8. Z = 9.4 .. 18.0: front shadowbox walls (with optional front-podium NFC pocket + rabbet)
+    if not nfc_front:
+        add_slab(outer.difference(front_opening), CHAMFER_TOP_Z_MM, FRAME_DEPTH_MM)
+    else:
+        y_c, w_rabbet, h_rabbet, r_pocket = _nfc_front_podium_metrics(
+            w_win, bottom_b, nfc_diameter_mm
+        )
+        front_pocket = Point(0.0, y_c).buffer(r_pocket, quad_segs=48)
+        front_rabbet = _rounded_rect(w_rabbet, h_rabbet, 1.2, cx=0.0, cy=y_c)
+        add_slab(outer.difference(front_opening), CHAMFER_TOP_Z_MM, NFC_FRONT_POCKET_Z0_MM)
+        add_slab(
+            outer.difference(unary_union([front_opening, front_pocket])),
+            NFC_FRONT_POCKET_Z0_MM,
+            NFC_FRONT_RABBET_Z0_MM,
+        )
+        add_slab(
+            outer.difference(unary_union([front_opening, front_rabbet])),
+            NFC_FRONT_RABBET_Z0_MM,
+            FRAME_DEPTH_MM,
+        )
 
+    return trimesh.util.concatenate(slabs)
+
+
+def _nfc_front_icon_2d(cx: float, cy: float) -> Polygon | MultiPolygon:
+    """Build front-facing (non-mirrored) subtle contactless waves •))) for right side of Frame_NFC_Plate."""
+    ox = cx - 2.6
+    dot = Point(ox, cy).buffer(0.65, quad_segs=24)
+    arcs: List[Polygon] = []
+    angles_rad = np.radians(np.linspace(-42.0, 42.0, 21))
+    for radius in (2.2, 3.9, 5.6):
+        pts = [(ox + radius * math.cos(a), cy + radius * math.sin(a)) for a in angles_rad]
+        arcs.append(LineString(pts).buffer(0.36, cap_style="round", quad_segs=12))
+    return unary_union([dot, *arcs])
+
+
+def _build_nfc_front_plate(
+    map_window_mm: float,
+    bottom_bezel: float,
+    nfc_diameter_mm: float,
+) -> trimesh.Trimesh:
+    """Build flush front podium NFC nameplate (Z = 0.0..0.80 mm) with hidden bottom elephant-foot chamfer."""
+    y_c, w_rabbet, h_rabbet, _ = _nfc_front_podium_metrics(
+        map_window_mm, bottom_bezel, nfc_diameter_mm
+    )
+    w_plate = round(w_rabbet - NFC_FRONT_PLATE_CLEARANCE_MM * 2.0, 2)
+    h_plate = round(h_rabbet - NFC_FRONT_PLATE_CLEARANCE_MM * 2.0, 2)
+    plate_poly = _rounded_rect(w_plate, h_plate, 1.0, cx=0.0, cy=y_c)
+
+    slabs: List[trimesh.Trimesh] = []
+    for z0, z1, inset in (
+        (0.0, 0.20, 0.30),
+        (0.20, 0.40, 0.15),
+        (0.40, NFC_FRONT_PLATE_THICK_MM, 0.0),
+    ):
+        p = plate_poly.buffer(-inset, join_style="round") if inset > 0.0 else plate_poly
+        m = extrude_shapely(p, z0, z1)
+        if m is not None:
+            slabs.append(m)
     return trimesh.util.concatenate(slabs)
 
 
@@ -428,71 +518,156 @@ def _build_frame_backplate(
     return trimesh.util.concatenate(slabs)
 
 
-def _build_frame_text(req: GenerateRequest, map_window_mm: float) -> Optional[trimesh.Trimesh]:
-    """Build crisp embossed bezel text + architectural rule at Z = 18.0 .. 18.8 mm."""
-    _, top_b, bottom_b, w_out, _, _ = _frame_dims(map_window_mm, req.frame_style)
+def _build_frame_text(
+    req: GenerateRequest,
+    map_window_mm: float,
+    nfc_front: bool = False,
+) -> Tuple[Optional[trimesh.Trimesh], Optional[trimesh.Trimesh]]:
+    """Build crisp embossed bezel text (Z=18.0..18.8) and optional front NFC nameplate text (Z=0.80..1.60)."""
+    _, top_b, bottom_b, w_out, _, _ = _frame_dims(
+        map_window_mm,
+        req.frame_style,
+        nfc_front=nfc_front,
+        nfc_diameter_mm=req.nfc_diameter_mm,
+    )
     max_w = w_out - 14.0
     sub_font = resolve_subtitle_font(req.font_key, req.subtitle_font_key)
     text_polys: List[Any] = []
+    plate_polys: List[Any] = []
 
-    if req.frame_style == FrameStyle.GALLERY_MINIMAL:
-        top_poly = render_text_polygons(
-            req.top_text,
-            req.font_key,
-            max_width_mm=max_w,
-            target_height_mm=6.4,
-            stroke_boost_mm=0.05,
-            max_height_mm=8.4,
-        )
-        if top_poly is not None:
-            y_top = -(map_window_mm * 0.5) - 8.6
-            text_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_top))
+    if not nfc_front:
+        if req.frame_style == FrameStyle.GALLERY_MINIMAL:
+            top_poly = render_text_polygons(
+                req.top_text,
+                req.font_key,
+                max_width_mm=max_w,
+                target_height_mm=6.4,
+                stroke_boost_mm=0.05,
+                max_height_mm=8.4,
+            )
+            if top_poly is not None:
+                y_top = -(map_window_mm * 0.5) - 8.6
+                text_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_top))
 
-        bot_poly = render_text_polygons(
-            req.bottom_text,
-            sub_font,
-            max_width_mm=max_w,
-            target_height_mm=4.5,
-            stroke_boost_mm=0.06,
-            max_height_mm=6.2,
-        )
-        if bot_poly is not None:
-            y_bot = -(map_window_mm * 0.5) - 17.6
-            text_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_bot))
+            bot_poly = render_text_polygons(
+                req.bottom_text,
+                sub_font,
+                max_width_mm=max_w,
+                target_height_mm=4.5,
+                stroke_boost_mm=0.06,
+                max_height_mm=6.2,
+            )
+            if bot_poly is not None:
+                y_bot = -(map_window_mm * 0.5) - 17.6
+                text_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_bot))
 
-        if top_poly is not None and bot_poly is not None:
-            y_div = -(map_window_mm * 0.5) - 13.5
-            rule = box(-14.0, y_div - 0.42, 14.0, y_div + 0.42)
-            text_polys.append(rule)
+            if top_poly is not None and bot_poly is not None:
+                y_div = -(map_window_mm * 0.5) - 13.5
+                rule = box(-14.0, y_div - 0.42, 14.0, y_div + 0.42)
+                text_polys.append(rule)
+        else:
+            top_poly = render_text_polygons(
+                req.top_text,
+                req.font_key,
+                max_width_mm=max_w,
+                target_height_mm=6.6,
+                stroke_boost_mm=0.05,
+                max_height_mm=9.4,
+            )
+            if top_poly is not None:
+                y_top = (map_window_mm * 0.5) + (top_b * 0.5)
+                text_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_top))
+
+            bot_poly = render_text_polygons(
+                req.bottom_text,
+                sub_font,
+                max_width_mm=max_w,
+                target_height_mm=5.2,
+                stroke_boost_mm=0.06,
+                max_height_mm=8.2,
+            )
+            if bot_poly is not None:
+                y_bot = -(map_window_mm * 0.5) - (bottom_b * 0.5)
+                text_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_bot))
     else:
-        top_poly = render_text_polygons(
-            req.top_text,
-            req.font_key,
-            max_width_mm=max_w,
-            target_height_mm=6.6,
-            stroke_boost_mm=0.05,
-            max_height_mm=9.4,
+        y_c, w_rabbet, _, _ = _nfc_front_podium_metrics(
+            map_window_mm, bottom_b, req.nfc_diameter_mm
         )
-        if top_poly is not None:
-            y_top = (map_window_mm * 0.5) + (top_b * 0.5)
-            text_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_top))
+        w_plate = round(w_rabbet - NFC_FRONT_PLATE_CLEARANCE_MM * 2.0, 2)
+        max_w_plate = (w_plate - 24.0) if req.nfc_icon_mark else (w_plate - 10.0)
+        x_icon = w_plate * 0.5 - 6.8
 
-        bot_poly = render_text_polygons(
-            req.bottom_text,
-            sub_font,
-            max_width_mm=max_w,
-            target_height_mm=5.2,
-            stroke_boost_mm=0.06,
-            max_height_mm=8.2,
+        if req.frame_style == FrameStyle.GALLERY_MINIMAL:
+            top_poly = render_text_polygons(
+                req.top_text,
+                req.font_key,
+                max_width_mm=max_w_plate,
+                target_height_mm=6.4,
+                stroke_boost_mm=0.05,
+                max_height_mm=8.4,
+            )
+            if top_poly is not None:
+                plate_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_c + 4.4))
+
+            bot_poly = render_text_polygons(
+                req.bottom_text,
+                sub_font,
+                max_width_mm=max_w_plate,
+                target_height_mm=4.5,
+                stroke_boost_mm=0.06,
+                max_height_mm=6.2,
+            )
+            if bot_poly is not None:
+                plate_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_c - 4.6))
+
+            if top_poly is not None and bot_poly is not None:
+                y_div = y_c - 0.5
+                plate_polys.append(box(-14.0, y_div - 0.42, 14.0, y_div + 0.42))
+
+            if req.nfc_icon_mark:
+                plate_polys.append(_nfc_front_icon_2d(x_icon, y_c))
+        else:
+            top_poly = render_text_polygons(
+                req.top_text,
+                req.font_key,
+                max_width_mm=max_w,
+                target_height_mm=6.6,
+                stroke_boost_mm=0.05,
+                max_height_mm=9.4,
+            )
+            if top_poly is not None:
+                y_top = (map_window_mm * 0.5) + (top_b * 0.5)
+                text_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_top))
+
+            bot_poly = render_text_polygons(
+                req.bottom_text,
+                sub_font,
+                max_width_mm=max_w_plate,
+                target_height_mm=5.2,
+                stroke_boost_mm=0.06,
+                max_height_mm=8.2,
+            )
+            if bot_poly is not None:
+                plate_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_c))
+
+            if req.nfc_icon_mark:
+                plate_polys.append(_nfc_front_icon_2d(x_icon, y_c))
+
+    frame_text_mesh = (
+        extrude_shapely(unary_union(text_polys), FRAME_DEPTH_MM, FRAME_DEPTH_MM + TEXT_HEIGHT_MM)
+        if text_polys
+        else None
+    )
+    nfc_plate_text_mesh = (
+        extrude_shapely(
+            unary_union(plate_polys),
+            NFC_FRONT_PLATE_THICK_MM,
+            round(NFC_FRONT_PLATE_THICK_MM + TEXT_HEIGHT_MM, 2),
         )
-        if bot_poly is not None:
-            y_bot = -(map_window_mm * 0.5) - (bottom_b * 0.5)
-            text_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_bot))
-
-    if not text_polys:
-        return None
-    merged = unary_union(text_polys)
-    return extrude_shapely(merged, FRAME_DEPTH_MM, FRAME_DEPTH_MM + TEXT_HEIGHT_MM)
+        if plate_polys
+        else None
+    )
+    return frame_text_mesh, nfc_plate_text_mesh
 
 
 def _water_wave_pattern(water_geom: Any, half_span: float) -> Optional[Any]:
@@ -680,7 +855,7 @@ def _assign_ams_slots(
     # 5 or 6 colors total: allocate per-plate so EVERY individual plate uses strictly slots 1..4
     # with zero same-plate color conflicts.
     map_parts = [p for p in printable_parts if p.assembly == "map"]
-    frame_parts = [p for p in printable_parts if p.assembly in ("frame", "backplate")]
+    frame_parts = [p for p in printable_parts if p.assembly in ("frame", "backplate", "nfc_plate")]
     heart_parts = [p for p in printable_parts if p.assembly == "heart"]
 
     # 1) Map plate colors (at most 4: BLACK, WHITE, BLUE, EMERALD)
@@ -784,9 +959,20 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         map_swaps = 1
         max_ped_h = 7.2
 
+    nfc_front = bool(req.nfc_enabled and req.nfc_placement == NfcPlacement.FRONT)
+    nfc_back = bool(req.nfc_enabled and req.nfc_placement == NfcPlacement.BACK)
+
     map_tile_mm = req.map_window_mm + FLANGE_WIDTH_MM * 2.0
     backplate_mm = _backplate_width_mm(req.map_window_mm)
-    _, _, _, w_out, h_out, cy_frame = _frame_dims(req.map_window_mm, req.frame_style)
+    _, _, bottom_b, w_out, h_out, cy_frame = _frame_dims(
+        req.map_window_mm,
+        req.frame_style,
+        nfc_front=nfc_front,
+        nfc_diameter_mm=req.nfc_diameter_mm,
+    )
+    nfc_front_yc_mm = (
+        round(-(req.map_window_mm * 0.5) - (bottom_b * 0.5), 2) if nfc_front else 0.0
+    )
 
     parts: List[BuiltPart] = []
 
@@ -816,7 +1002,12 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         )
 
     # 1. Shadowbox Frame Body
-    frame_mesh = _build_frame_body(req.map_window_mm, req.frame_style)
+    frame_mesh = _build_frame_body(
+        req.map_window_mm,
+        req.frame_style,
+        nfc_front=nfc_front,
+        nfc_diameter_mm=req.nfc_diameter_mm,
+    )
     add_part(
         name="Frame_Body",
         display_name="Рамка-короб",
@@ -827,8 +1018,10 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         preview_offset=(0.0, 0.0, 0.0),
     )
 
-    # 2. Frame Text
-    text_mesh = _build_frame_text(req, req.map_window_mm)
+    # 2. Frame Text & Optional Front NFC Podium Nameplate
+    text_mesh, nfc_plate_text_mesh = _build_frame_text(
+        req, req.map_window_mm, nfc_front=nfc_front
+    )
     if text_mesh is not None:
         add_part(
             name="Frame_Text",
@@ -840,12 +1033,36 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
             preview_offset=(0.0, 0.0, 0.0),
         )
 
+    if nfc_front:
+        nfc_plate_mesh = _build_nfc_front_plate(
+            req.map_window_mm, bottom_b, req.nfc_diameter_mm
+        )
+        add_part(
+            name="Frame_NFC_Plate",
+            display_name="Плашка NFC (лицевая)",
+            mesh=nfc_plate_mesh,
+            fcolor=req.frame_color,
+            assembly="nfc_plate",
+            infill_factor=0.95,
+            preview_offset=(0.0, 0.0, NFC_FRONT_RABBET_Z0_MM),
+        )
+        if nfc_plate_text_mesh is not None:
+            add_part(
+                name="Frame_NFC_Text",
+                display_name="Надпись и значок NFC",
+                mesh=nfc_plate_text_mesh,
+                fcolor=req.text_color,
+                assembly="nfc_plate",
+                infill_factor=0.95,
+                preview_offset=(0.0, 0.0, NFC_FRONT_RABBET_Z0_MM),
+            )
+
     # 3. Flush Rear Frame Backplate
     if req.include_backplate:
         bp_mesh = _build_frame_backplate(
             req.map_window_mm,
             flange_thickness,
-            nfc_enabled=req.nfc_enabled,
+            nfc_enabled=nfc_back,
             nfc_diameter_mm=req.nfc_diameter_mm,
             nfc_icon_mark=req.nfc_icon_mark,
         )
@@ -1293,7 +1510,10 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         )
 
     frame_swaps = 1 if (text_mesh is not None and req.text_color != req.frame_color) else 0
-    ams_swaps = frame_swaps + map_swaps
+    plate_swaps = (
+        1 if (nfc_plate_text_mesh is not None and req.text_color != req.frame_color) else 0
+    )
+    ams_swaps = frame_swaps + plate_swaps + map_swaps
     purge_g = round(ams_swaps * 0.55, 1)
     total_weight_g = round(total_weight_g + purge_g, 1)
     estimated_time_min = int(round(total_weight_g * 1.15 + 15 + ams_swaps * 2))
@@ -1315,6 +1535,8 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         fits_a1_bed=fits_a1_bed,
         part_summaries=summaries,
         nfc_enabled=req.nfc_enabled,
+        nfc_placement=req.nfc_placement.value,
         nfc_diameter_mm=req.nfc_diameter_mm,
         nfc_icon_mark=req.nfc_icon_mark,
+        nfc_front_yc_mm=nfc_front_yc_mm,
     )

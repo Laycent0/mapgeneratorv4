@@ -51,6 +51,11 @@ class MarkerStyle(str, Enum):
     NONE = "none"
 
 
+class NfcPlacement(str, Enum):
+    FRONT = "front"
+    BACK = "back"
+
+
 class GenerateRequest(BaseModel):
     center_lat: float = Field(59.9398, ge=-85.0, le=85.0)
     center_lon: float = Field(30.3146, ge=-180.0, le=180.0)
@@ -81,6 +86,7 @@ class GenerateRequest(BaseModel):
     include_backplate: bool = True
     exclude_marker_from_3mf: bool = False
     nfc_enabled: bool = False
+    nfc_placement: NfcPlacement = NfcPlacement.FRONT
     nfc_diameter_mm: float = Field(25.0, ge=20.0, le=35.0)
     nfc_icon_mark: bool = True
 
@@ -100,7 +106,11 @@ class GenerateRequest(BaseModel):
                 and "map_mode" not in self.model_fields_set
             ):
                 self.map_mode = MapMode.EMERALD_RIVERS
-        if self.nfc_enabled and not self.include_backplate:
+        if (
+            self.nfc_enabled
+            and self.nfc_placement == NfcPlacement.BACK
+            and not self.include_backplate
+        ):
             self.include_backplate = True
         return self
 

@@ -10,7 +10,7 @@ from xml.sax.saxutils import escape
 import trimesh
 
 from .mesh_builder import BuildBundle, BuiltPart
-from .models import GenerateRequest, MapMode
+from .models import GenerateRequest, MapMode, NfcPlacement
 
 _MAP_MODE_LABELS = {
     MapMode.CLASSIC_BW: "Классика Ч/Б",
@@ -62,7 +62,10 @@ def build_preview_glb_bytes(bundle: BuildBundle) -> bytes:
             height=0.45,
             sections=48,
         )
-        ghost_mesh.apply_translation([0.0, 0.0, 0.875])
+        if bundle.nfc_placement == "front":
+            ghost_mesh.apply_translation([0.0, bundle.nfc_front_yc_mm, 16.275])
+        else:
+            ghost_mesh.apply_translation([0.0, 0.0, 0.875])
         ghost_mat = trimesh.visual.material.PBRMaterial(
             name="NFC_Ghost",
             baseColorFactor=[0, 174, 66, 170],
@@ -83,6 +86,7 @@ def _compute_plate_transforms(
 ) -> Dict[str, Tuple[float, float, float]]:
     """Compute non-overlapping Bambu A1 (256x256 mm) build-plate XYZ centers for all assemblies."""
     w_frame = bundle.frame_outer_width_mm
+    h_frame = bundle.frame_outer_height_mm
     w_map = bundle.map_tile_mm
     bp_w = bundle.backplate_mm
     cy_frame = bundle.frame_cy_mm
@@ -94,12 +98,15 @@ def _compute_plate_transforms(
             return {"heart": (128.0, 128.0, 0.0)}
         if include_assemblies == {"backplate"}:
             return {"backplate": (128.0, 128.0, 0.0)}
+        if include_assemblies == {"nfc_plate"}:
+            return {"nfc_plate": (128.0, round(128.0 - bundle.nfc_front_yc_mm, 2), 0.0)}
         if include_assemblies == {"frame"}:
             return {"frame": (128.0, round(128.0 - cy_frame, 2), 0.0)}
         if include_assemblies == {"frame", "backplate"}:
             if w_frame <= 132.0 and bp_w <= 122.0:
+                frame_y = max(82.0, round(h_frame * 0.5 + 3.0, 2))
                 return {
-                    "frame": (67.0, round(78.0 - cy_frame, 2), 0.0),
+                    "frame": (67.0, round(frame_y - cy_frame, 2), 0.0),
                     "backplate": (194.0, 194.0, 0.0),
                 }
             bp_x = round(128.0 + w_frame * 0.5 + bp_w * 0.5 + 12.0, 2)
@@ -109,10 +116,13 @@ def _compute_plate_transforms(
             }
 
     if w_frame <= 130.0 and w_map <= 116.0 and bp_w <= 119.0:
-        frame_pos = (67.0, round(78.0 - cy_frame, 2), 0.0)
+        frame_y = max(82.0, round(h_frame * 0.5 + 3.0, 2))
+        frame_pos = (67.0, round(frame_y - cy_frame, 2), 0.0)
         map_pos = (195.0, 195.0, 0.0)
         backplate_pos = (195.0, 66.0, 0.0)
-        heart_pos = (67.0, 205.0, 0.0)
+        heart_y = 178.0 if frame_y <= 82.0 else round(frame_y + h_frame * 0.5 + 14.0, 2)
+        heart_pos = (67.0, heart_y, 0.0)
+        nfc_plate_pos = (67.0, round(224.0 - bundle.nfc_front_yc_mm, 2), 0.0)
     else:
         frame_pos = (128.0, round(128.0 - cy_frame, 2), 0.0)
         map_x = round(128.0 + w_frame * 0.5 + w_map * 0.5 + 14.0, 2)
@@ -120,10 +130,13 @@ def _compute_plate_transforms(
         map_pos = (map_x, 128.0, 0.0)
         backplate_pos = (bp_x, 128.0, 0.0)
         heart_pos = (map_x, round(128.0 + w_map * 0.5 + 22.0, 2), 0.0)
+        plate_cy = round(128.0 - w_map * 0.5 - (bundle.nfc_diameter_mm + 2.2) * 0.5 - 12.0, 2)
+        nfc_plate_pos = (map_x, round(plate_cy - bundle.nfc_front_yc_mm, 2), 0.0)
 
     return {
         "frame": frame_pos,
         "backplate": backplate_pos,
+        "nfc_plate": nfc_plate_pos,
         "map": map_pos,
         "heart": heart_pos,
     }
@@ -204,6 +217,7 @@ def build_3mf_bytes(
     assemblies: Dict[str, List[Tuple[int, BuiltPart]]] = {
         "frame": [],
         "backplate": [],
+        "nfc_plate": [],
         "map": [],
         "heart": [],
     }
@@ -218,6 +232,7 @@ def build_3mf_bytes(
     assembly_titles = {
         "frame": "Shadowbox_Frame",
         "backplate": "Frame_Backplate",
+        "nfc_plate": "NFC_Nameplate",
         "map": "Map_Tile",
         "heart": "Heart_Pin",
     }
@@ -227,7 +242,7 @@ def build_3mf_bytes(
         "<config>",
     ]
 
-    for asm_key in ("frame", "backplate", "map", "heart"):
+    for asm_key in ("frame", "backplate", "nfc_plate", "map", "heart"):
         items = assemblies.get(asm_key, [])
         if not items:
             continue
@@ -326,6 +341,11 @@ def build_stl_zip_bytes(bundle: BuildBundle, req: GenerateRequest) -> bytes:
             p3_bytes = build_3mf_bytes(bundle, include_assemblies={"heart"})
             zf.writestr("03_Метка.3mf", p3_bytes)
 
+        plate4_parts = [p for p in bundle.parts if p.assembly == "nfc_plate"]
+        if plate4_parts:
+            p4_bytes = build_3mf_bytes(bundle, include_assemblies={"nfc_plate"})
+            zf.writestr("04_Плашка_NFC.3mf", p4_bytes)
+
         # 3. Russian Bambu A1 + AMS Lite guide (no pricing)
         mode_label = _MAP_MODE_LABELS.get(req.map_mode, req.map_mode.value)
         guide_lines = [
@@ -357,6 +377,9 @@ def build_stl_zip_bytes(bundle: BuildBundle, req: GenerateRequest) -> bytes:
             guide_lines.append(
                 "Пластина 3 — Метка исключена из .3MF (отдельный файл Heart_Pin.stl приложен в архиве)."
             )
+        if plate4_parts:
+            guide_lines.append("Пластина 4 — 04_Плашка_NFC.3mf (~7 мин печати, 1 смена цвета):")
+            guide_lines.extend(_format_plate_slots(plate4_parts))
 
         guide_lines.extend(
             [
@@ -393,25 +416,49 @@ def build_stl_zip_bytes(bundle: BuildBundle, req: GenerateRequest) -> bytes:
         )
         if req.nfc_enabled:
             slot_d = req.nfc_diameter_mm + 0.8
-            icon_note = (
-                "к выгравированному значку волн NFC на задней стороне рамки!"
-                if req.nfc_icon_mark
-                else "к центру задней стороны крышки рамки!"
-            )
-            guide_lines.extend(
-                [
-                    "",
-                    "--- ВСТРОЕННЫЙ КАРМАН ПОД NFC-МЕТКУ ---",
-                    f"Параметры кармана: метка Ø {req.nfc_diameter_mm:.0f} мм, диаметр посадочного гнезда {slot_d:.1f} мм,",
-                    "глубина кармана 1.6 мм, толщина радиопрозрачной стенки 0.6 мм (3 слоя по 0.20 мм).",
-                    "Поддержки (Supports) и пауза печати НЕ требуются — карман печатается чисто и сразу готов к установке.",
-                    "Пошаговая установка NFC-метки:",
-                    "1. Сначала запишите на NFC-метку нужную ссылку, плейлист, фото или сообщение (например, через приложение NFC Tools).",
-                    "2. Перед закрытием рамки вклейте или вложите NFC-метку в круглый карман на ВНУТРЕННЕЙ стороне",
-                    "   крышки Frame_Backplate (клеевой стороной к тонкой стенке 0.6 мм; внизу бортика есть выемка для удобного извлечения).",
-                    f"3. Для считывания поднесите верхний край iPhone (рядом с камерой) или центр задней панели Android {icon_note}",
-                ]
-            )
+            if req.nfc_placement == NfcPlacement.FRONT:
+                icon_note = (
+                    "к нижней плашке (ориентир — рельефный значок волн NFC справа)!"
+                    if req.nfc_icon_mark
+                    else "к центру нижней плашки с надписью!"
+                )
+                guide_lines.extend(
+                    [
+                        "",
+                        "--- ВСТРОЕННЫЙ ЛИЦЕВОЙ КАРМАН ПОД NFC-МЕТКУ (ПОДИУМ С ЛИЦЕВОЙ СТОРОНЫ) ---",
+                        f"Параметры кармана: метка Ø {req.nfc_diameter_mm:.0f} мм, диаметр посадочного гнезда {slot_d:.1f} мм,",
+                        "глубина кармана 1.2 мм (подходят тонкие стикеры 0.3 мм, антиметаллические метки 0.8 мм и PVC-монеты 1.0 мм),",
+                        "толщина передней радиопрозрачной стенки плашки Frame_NFC_Plate — 0.8 мм (4 слоя по 0.20 мм).",
+                        "Поддержки (Supports) и пауза печати НЕ требуются! Плашка печатается отдельно из файла 04_Плашка_NFC.3mf",
+                        "за ~7 минут с 1 сменой цвета (а корпус рамки Frame_Body в стиле Галерея печатается вообще без смен цвета).",
+                        "Пошаговая установка NFC-метки:",
+                        "1. Сначала запишите на NFC-метку нужную ссылку, плейлист, фото или сообщение (например, через приложение NFC Tools).",
+                        "2. Вложите или вклейте NFC-метку в круглый карман на нижнем подиуме лицевой стороны рамки Frame_Body.",
+                        "3. Закройте карман заподлицо плашкой с надписью Frame_NFC_Plate (из файла 04_Плашка_NFC.3mf) — при желании",
+                        "   нанесите 2–4 микрокапли клея B-7000 по краям посадочной ступеньки.",
+                        f"4. NFC сканируется мгновенно прямо с ЛИЦЕВОЙ стороны (со стороны сердечка): поднесите верхний край iPhone или центр Android {icon_note}",
+                    ]
+                )
+            else:
+                icon_note = (
+                    "к выгравированному значку волн NFC на задней стороне рамки!"
+                    if req.nfc_icon_mark
+                    else "к центру задней стороны крышки рамки!"
+                )
+                guide_lines.extend(
+                    [
+                        "",
+                        "--- ВСТРОЕННЫЙ КАРМАН ПОД NFC-МЕТКУ (НА ЗАДНЕЙ КРЫШКЕ) ---",
+                        f"Параметры кармана: метка Ø {req.nfc_diameter_mm:.0f} мм, диаметр посадочного гнезда {slot_d:.1f} мм,",
+                        "глубина кармана 1.6 мм, толщина радиопрозрачной стенки 0.6 мм (3 слоя по 0.20 мм).",
+                        "Поддержки (Supports) и пауза печати НЕ требуются — карман печатается чисто и сразу готов к установке.",
+                        "Пошаговая установка NFC-метки:",
+                        "1. Сначала запишите на NFC-метку нужную ссылку, плейлист, фото или сообщение (например, через приложение NFC Tools).",
+                        "2. Перед закрытием рамки вклейте или вложите NFC-метку в круглый карман на ВНУТРЕННЕЙ стороне",
+                        "   крышки Frame_Backplate (клеевой стороной к тонкой стенке 0.6 мм; внизу бортика есть выемка для удобного извлечения).",
+                        f"3. Для считывания поднесите верхний край iPhone (рядом с камерой) или центр задней панели Android {icon_note}",
+                    ]
+                )
         zf.writestr("ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt", "\n".join(guide_lines).encode("utf-8"))
 
     return buf.getvalue()

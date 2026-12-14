@@ -923,30 +923,36 @@ function animate() {
 }
 animate();
 
-function isNfcGhostObject(obj) {
+function matchesPartPrefix(obj, prefix) {
   if (!obj) return false;
   const ownName = obj.name || '';
   const parentName = (obj.parent && obj.parent.name) || '';
-  return ownName.startsWith('NFC_Ghost') || parentName.startsWith('NFC_Ghost');
+  return ownName.startsWith(prefix) || parentName.startsWith(prefix);
+}
+
+function isNfcGhostObject(obj) {
+  return matchesPartPrefix(obj, 'NFC_Ghost');
 }
 
 function applyExplodedState() {
+  const nfcPlace = getSelectedValue('nfc_placement', 'front');
   modelRoot.traverse((obj) => {
     if (!obj.isMesh) return;
     if (obj.userData.origZ === undefined) {
       obj.userData.origZ = obj.position.z;
     }
-    const name = obj.name || (obj.parent && obj.parent.name) || '';
     if (!state.exploded) {
       obj.position.z = obj.userData.origZ;
-    } else if (name === 'Frame_Backplate' || name.startsWith('Frame_Backplate')) {
+    } else if (matchesPartPrefix(obj, 'Frame_Backplate')) {
       obj.position.z = obj.userData.origZ - 52;
-    } else if (name.startsWith('Map_')) {
+    } else if (matchesPartPrefix(obj, 'Map_')) {
       obj.position.z = obj.userData.origZ - 26;
-    } else if (name === 'Heart_Pin' || name.startsWith('Heart_Pin')) {
+    } else if (matchesPartPrefix(obj, 'Heart_Pin')) {
       obj.position.z = obj.userData.origZ + 28;
-    } else if (name === 'NFC_Ghost' || name.startsWith('NFC_Ghost') || isNfcGhostObject(obj)) {
-      obj.position.z = obj.userData.origZ - 39;
+    } else if (matchesPartPrefix(obj, 'Frame_NFC_Plate') || matchesPartPrefix(obj, 'Frame_NFC_Text')) {
+      obj.position.z = obj.userData.origZ + 34;
+    } else if (isNfcGhostObject(obj)) {
+      obj.position.z = nfcPlace === 'front' ? obj.userData.origZ + 18 : obj.userData.origZ - 39;
     } else {
       obj.position.z = obj.userData.origZ;
     }
@@ -1167,6 +1173,7 @@ function buildPayload() {
     top_text: el.inpTopText.value,
     bottom_text: el.inpBottomText.value,
     nfc_enabled: Boolean(el.inpNfcEnabled && el.inpNfcEnabled.checked),
+    nfc_placement: getSelectedValue('nfc_placement', 'front'),
     nfc_diameter_mm: Number(getSelectedValue('nfc_diameter', '25')),
     nfc_icon_mark: Boolean(el.inpNfcIcon ? el.inpNfcIcon.checked : true),
   };
@@ -1619,10 +1626,22 @@ if (el.swatchesMarker) {
 function syncNfcUI() {
   if (!el.nfcControls || !el.inpNfcEnabled) return;
   el.nfcControls.classList.toggle('hidden', !el.inpNfcEnabled.checked);
+  const placement = getSelectedValue('nfc_placement', 'front');
+  if (el.nfcHint) {
+    el.nfcHint.textContent =
+      placement === 'back'
+        ? 'Скрытый карман изнутри задней крышки (0.6 мм) — размеры рамки не меняются, считывание сзади.'
+        : 'Карман спереди под плашкой с текстом (0.8 мм) — мгновенное считывание со стороны сердца, без поддержек.';
+  }
 }
 
 el.inpBackplate.addEventListener('change', () => {
-  if (!el.inpBackplate.checked && el.inpNfcEnabled && el.inpNfcEnabled.checked) {
+  if (
+    !el.inpBackplate.checked &&
+    el.inpNfcEnabled &&
+    el.inpNfcEnabled.checked &&
+    getSelectedValue('nfc_placement', 'front') === 'back'
+  ) {
     el.inpNfcEnabled.checked = false;
     syncNfcUI();
   }
@@ -1633,17 +1652,37 @@ if (el.inpNfcEnabled) {
   el.inpNfcEnabled.addEventListener('change', () => {
     syncNfcUI();
     if (el.inpNfcEnabled.checked) {
-      if (el.inpBackplate && !el.inpBackplate.checked) {
+      const placement = getSelectedValue('nfc_placement', 'front');
+      if (placement === 'back' && el.inpBackplate && !el.inpBackplate.checked) {
         el.inpBackplate.checked = true;
       }
       if (!isMobileViewport()) {
         state.userOrbited = false;
-        applyCameraPreset('back');
+        applyCameraPreset(placement === 'back' ? 'back' : 'iso');
       }
     }
     generatePreview();
   });
 }
+
+wireSegmentedGroup('nfc-placement-group', (val) => {
+  const placement = val || getSelectedValue('nfc_placement', 'front');
+  syncNfcUI();
+  if (
+    placement === 'back' &&
+    el.inpNfcEnabled &&
+    el.inpNfcEnabled.checked &&
+    el.inpBackplate &&
+    !el.inpBackplate.checked
+  ) {
+    el.inpBackplate.checked = true;
+  }
+  if (!isMobileViewport()) {
+    state.userOrbited = false;
+    applyCameraPreset(placement === 'back' ? 'back' : 'iso');
+  }
+  generatePreview();
+});
 
 wireSegmentedGroup('nfc-diameter-group', () => {
   generatePreview();
@@ -1663,8 +1702,9 @@ if (el.btnNfcInspect) {
     state.exploded = true;
     if (el.btnCamExplode) el.btnCamExplode.classList.add('active');
     applyExplodedState();
+    const placement = getSelectedValue('nfc_placement', 'front');
     state.userOrbited = false;
-    applyCameraPreset('back');
+    applyCameraPreset(placement === 'back' ? 'back' : 'iso');
   });
 }
 
@@ -1841,7 +1881,7 @@ function applyUrlParams() {
   if (!search || search.length <= 1) return false;
 
   const params = new URLSearchParams(search);
-  const supportedKeys = ['top_text', 'bottom_text', 'font', 'palette', 'map_mode', 'marker', 'size', 'address', 'theme', 'nfc'];
+  const supportedKeys = ['top_text', 'bottom_text', 'font', 'palette', 'map_mode', 'marker', 'size', 'address', 'theme', 'nfc', 'nfc_side'];
   if (!supportedKeys.some((k) => params.has(k))) return false;
 
   const themeParam = (params.get('theme') || '').trim().toLowerCase();
@@ -1918,6 +1958,12 @@ function applyUrlParams() {
     if (winMm) el.inpWindowMm.value = winMm;
   }
 
+  const rawNfcSide = (params.get('nfc_side') || '').trim().toLowerCase();
+  const nfcPlacement = rawNfcSide === 'back' || rawNfcSide === 'rear' ? 'back' : 'front';
+  if (rawNfcSide === 'back' || rawNfcSide === 'rear' || rawNfcSide === 'front') {
+    setRadioValue('nfc-placement-group', 'nfc_placement', nfcPlacement);
+  }
+
   const rawNfc = (params.get('nfc') || '').trim().toLowerCase();
   if (rawNfc) {
     let nfcDiam = null;
@@ -1926,7 +1972,8 @@ function applyUrlParams() {
     else if (rawNfc === '30') nfcDiam = '30';
     if (nfcDiam) {
       if (el.inpNfcEnabled) el.inpNfcEnabled.checked = true;
-      if (el.inpBackplate) el.inpBackplate.checked = true;
+      setRadioValue('nfc-placement-group', 'nfc_placement', nfcPlacement);
+      if (nfcPlacement === 'back' && el.inpBackplate) el.inpBackplate.checked = true;
       setRadioValue('nfc-diameter-group', 'nfc_diameter', nfcDiam);
     }
   }
