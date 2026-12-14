@@ -42,7 +42,14 @@ const state = {
   sliceZ: SLICE_MAX_MM,
   activeCameraView: 'iso',
   isSyncingMapCenter: false,
+  mobileTab: 'map',
+  userOrbited: false,
 };
+
+const MOBILE_MQ = window.matchMedia('(max-width: 920px)');
+function isMobileViewport() {
+  return MOBILE_MQ.matches;
+}
 
 // ---------------------------------------------------------------------------
 // DOM References
@@ -101,9 +108,18 @@ const el = {
   physBedText: document.getElementById('phys-bed-text'),
 
   btnGenerate: document.getElementById('btn-generate'),
+  btnGenerateMobile: document.getElementById('btn-generate-mobile'),
   genSpinner: document.getElementById('gen-spinner'),
   btnDl3mf: document.getElementById('btn-dl-3mf'),
   btnDlZip: document.getElementById('btn-dl-zip'),
+  btnDl3mfMobile: document.getElementById('btn-dl-3mf-mobile'),
+  btnDlZipMobile: document.getElementById('btn-dl-zip-mobile'),
+
+  mobileTabbar: document.getElementById('mobile-tabbar'),
+  mobile3dBadge: document.getElementById('mobile-3d-badge'),
+  metaThemeColor: document.getElementById('meta-theme-color'),
+  mapTopBar: document.querySelector('.map-top-bar'),
+  mapBottomDock: document.querySelector('.map-bottom-dock'),
 
   viewerContainer: document.getElementById('viewer-3d'),
   viewerOverlay: document.getElementById('viewer-overlay'),
@@ -324,7 +340,7 @@ const map = new maplibregl.Map({
   container: 'map',
   style: MAP_STYLES[state.mapTheme],
   center: [state.centerLon, state.centerLat],
-  zoom: 14.6,
+  zoom: window.innerWidth <= 520 ? 13.85 : 14.6,
   pitch: 0,
   bearing: 0,
   attributionControl: false,
@@ -496,8 +512,25 @@ function positionFloatingBadge(corners) {
     if (pt.y > maxY) maxY = pt.y;
   }
 
-  const centerX = clamp((minX + maxX) * 0.5, 130, paneRect.width - 130);
-  const badgeTop = clamp(maxY + 6, 98, paneRect.height - 118);
+  let topLimit = 98;
+  if (el.mapTopBar) {
+    const topRect = el.mapTopBar.getBoundingClientRect();
+    if (topRect.height > 0) {
+      topLimit = Math.max(76, topRect.bottom - paneRect.top + 8);
+    }
+  }
+
+  let bottomLimit = paneRect.height - 118;
+  if (el.mapBottomDock) {
+    const dockRect = el.mapBottomDock.getBoundingClientRect();
+    if (dockRect.height > 0) {
+      bottomLimit = Math.max(topLimit + 10, dockRect.top - paneRect.top - 42);
+    }
+  }
+
+  const badgeHalfW = Math.min(130, paneRect.width * 0.44);
+  const centerX = clamp((minX + maxX) * 0.5, badgeHalfW, paneRect.width - badgeHalfW);
+  const badgeTop = clamp(maxY + 6, topLimit, bottomLimit);
 
   el.captureLiveBadge.style.left = `${Math.round(centerX)}px`;
   el.captureLiveBadge.style.top = `${Math.round(badgeTop)}px`;
@@ -574,6 +607,9 @@ function setMapTheme(theme) {
   }
   state.mapTheme = normalized;
   document.documentElement.dataset.theme = normalized;
+  if (el.metaThemeColor) {
+    el.metaThemeColor.setAttribute('content', normalized === 'dark' ? '#16191e' : '#ffffff');
+  }
 
   document.querySelectorAll('[data-map-theme]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.mapTheme === normalized);
@@ -609,6 +645,9 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.target.set(0, -6, 8);
 controls.update();
+controls.addEventListener('start', () => {
+  state.userOrbited = true;
+});
 
 // Horizontal Clipping Plane for Vertical Layer Slicer (Z-up)
 const sliceClipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), SLICE_MAX_MM);
@@ -822,12 +861,41 @@ function getFrameYCenter() {
   return getSelectedValue('frame_style', 'gallery_minimal') === 'gallery_minimal' ? -6 : 0;
 }
 
+function getPortraitCamScale() {
+  return camera.aspect < 0.92 ? clamp(0.96 / camera.aspect, 1.0, 1.6) : 1.0;
+}
+
+function applyCameraPreset(viewKey) {
+  const yCenter = getFrameYCenter();
+  const s = getPortraitCamScale();
+  if (viewKey === 'front') {
+    camera.position.set(0, yCenter, 340 * s);
+    controls.target.set(0, yCenter, 8);
+    setActiveCameraBtn('front');
+  } else if (viewKey === 'back') {
+    camera.position.set(85 * s, -24 * s, -300 * s);
+    controls.target.set(0, yCenter, 8);
+    setActiveCameraBtn('back');
+  } else if (viewKey === 'bed') {
+    camera.position.set(195 * s, -205 * s, 340 * s);
+    controls.target.set(0, yCenter, 4);
+  } else {
+    camera.position.set(145 * s, -110 * s, 310 * s);
+    controls.target.set(0, yCenter, 8);
+    setActiveCameraBtn('iso');
+  }
+  controls.update();
+}
+
 function resizeViewer() {
   const w = el.viewerContainer.clientWidth || 500;
   const h = el.viewerContainer.clientHeight || 400;
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   renderer.setSize(w, h);
+  if (!state.userOrbited) {
+    applyCameraPreset(state.showA1Bed ? 'bed' : state.activeCameraView);
+  }
 }
 
 // Observe layout resizes (drawer collapse, window resize) for BOTH MapLibre & Three.js
@@ -1074,8 +1142,39 @@ function buildPayload() {
 
 function setGenerating(busy) {
   el.btnGenerate.disabled = busy;
+  if (el.btnGenerateMobile) el.btnGenerateMobile.disabled = busy;
   el.genSpinner.classList.toggle('hidden', !busy);
   el.viewerOverlay.classList.toggle('hidden', !busy);
+}
+
+function setExportButtonsDisabled(disabled) {
+  el.btnDl3mf.disabled = disabled;
+  el.btnDlZip.disabled = disabled;
+  if (el.btnDl3mfMobile) el.btnDl3mfMobile.disabled = disabled;
+  if (el.btnDlZipMobile) el.btnDlZipMobile.disabled = disabled;
+}
+
+function setMobileTab(tab) {
+  const normalized = tab === 'viewer' || tab === 'settings' ? tab : 'map';
+  state.mobileTab = normalized;
+  if (el.workspace) {
+    el.workspace.dataset.mobileTab = normalized;
+  }
+  if (el.mobileTabbar) {
+    el.mobileTabbar.querySelectorAll('.mobile-tab').forEach((btn) => {
+      const isActive = btn.dataset.tab === normalized;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    });
+  }
+  if (normalized === 'viewer' && el.mobile3dBadge) {
+    el.mobile3dBadge.classList.add('hidden');
+  }
+  requestAnimationFrame(() => {
+    map.resize();
+    refreshCaptureOverlay();
+    resizeViewer();
+  });
 }
 
 async function generatePreview() {
@@ -1139,8 +1238,11 @@ async function generatePreview() {
       el.warningsBox.classList.add('hidden');
     }
 
-    el.btnDl3mf.disabled = false;
-    el.btnDlZip.disabled = false;
+    setExportButtonsDisabled(false);
+
+    if (isMobileViewport() && state.mobileTab !== 'viewer' && el.mobile3dBadge) {
+      el.mobile3dBadge.classList.remove('hidden');
+    }
 
     if (data.glb_base64) {
       if (state.lastGlbBlobUrl) {
@@ -1206,7 +1308,7 @@ async function runSearch(options = {}) {
       el.searchResults.classList.add('hidden');
       refreshCaptureOverlay();
       generatePreview();
-      map.flyTo({ center: [lon, lat], zoom: 15.5, duration: 750 });
+      map.flyTo({ center: [lon, lat], zoom: window.innerWidth <= 520 ? 14.4 : 15.5, duration: 750 });
     };
 
     if (autoSelectFirst) {
@@ -1508,7 +1610,7 @@ document.querySelectorAll('.city-chip').forEach((btn) => {
     state.heartLon = lon;
     syncSwatchUI();
     generatePreview();
-    map.flyTo({ center: [lon, lat], zoom: 15.2, duration: 750 });
+    map.flyTo({ center: [lon, lat], zoom: window.innerWidth <= 520 ? 14.3 : 15.2, duration: 750 });
   });
 });
 
@@ -1528,38 +1630,67 @@ document.addEventListener('click', (e) => {
   }
 });
 
+// Mobile Bottom Tab Bar
+if (el.mobileTabbar) {
+  el.mobileTabbar.querySelectorAll('.mobile-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setMobileTab(btn.dataset.tab);
+    });
+  });
+}
+
+window.addEventListener('orientationchange', () => {
+  setTimeout(() => {
+    map.resize();
+    refreshCaptureOverlay();
+    resizeViewer();
+  }, 180);
+});
+
 // Primary Actions
-el.btnGenerate.addEventListener('click', generatePreview);
+function triggerManualGenerate() {
+  if (isMobileViewport()) {
+    setMobileTab('viewer');
+  }
+  generatePreview();
+}
+
+el.btnGenerate.addEventListener('click', triggerManualGenerate);
+if (el.btnGenerateMobile) {
+  el.btnGenerateMobile.addEventListener('click', triggerManualGenerate);
+}
+
 el.btnDl3mf.addEventListener('click', () => {
   downloadExportPost('/api/export/3mf', el.btnDl3mf, 'MapFrame3D.3mf');
 });
 el.btnDlZip.addEventListener('click', () => {
   downloadExportPost('/api/export/stl-zip', el.btnDlZip, 'MapFrame3D_PACK.zip');
 });
+if (el.btnDl3mfMobile) {
+  el.btnDl3mfMobile.addEventListener('click', () => {
+    downloadExportPost('/api/export/3mf', el.btnDl3mfMobile, 'MapFrame3D.3mf');
+  });
+}
+if (el.btnDlZipMobile) {
+  el.btnDlZipMobile.addEventListener('click', () => {
+    downloadExportPost('/api/export/stl-zip', el.btnDlZipMobile, 'MapFrame3D_PACK.zip');
+  });
+}
 
 // 3D Toolbar Controls
 el.btnCamIso.addEventListener('click', () => {
-  const yCenter = getFrameYCenter();
-  camera.position.set(145, -110, 310);
-  controls.target.set(0, yCenter, 8);
-  controls.update();
-  setActiveCameraBtn('iso');
+  state.userOrbited = false;
+  applyCameraPreset('iso');
 });
 
 el.btnCamFront.addEventListener('click', () => {
-  const yCenter = getFrameYCenter();
-  camera.position.set(0, yCenter, 340);
-  controls.target.set(0, yCenter, 8);
-  controls.update();
-  setActiveCameraBtn('front');
+  state.userOrbited = false;
+  applyCameraPreset('front');
 });
 
 el.btnCamBack.addEventListener('click', () => {
-  const yCenter = getFrameYCenter();
-  camera.position.set(85, -24, -300);
-  controls.target.set(0, yCenter, 8);
-  controls.update();
-  setActiveCameraBtn('back');
+  state.userOrbited = false;
+  applyCameraPreset('back');
 });
 
 el.btnCamExplode.addEventListener('click', () => {
@@ -1573,10 +1704,8 @@ el.btnBedToggle.addEventListener('click', () => {
   el.btnBedToggle.classList.toggle('active', state.showA1Bed);
   a1BedGroup.visible = state.showA1Bed;
   if (state.showA1Bed) {
-    const yCenter = getFrameYCenter();
-    camera.position.set(195, -205, 340);
-    controls.target.set(0, yCenter, 4);
-    controls.update();
+    state.userOrbited = false;
+    applyCameraPreset('bed');
   }
 });
 

@@ -2,10 +2,11 @@
 <html lang="ru" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#ffffff" id="meta-theme-color" />
   <title>MapFrame Studio v4 — 3D-генератор архитектурных карт</title>
   <link rel="stylesheet" href="/static/vendor/maplibre-gl.css" />
-  <link rel="stylesheet" href="/static/style.css?v=4.0" />
+  <link rel="stylesheet" href="/static/style.css?v=4.2" />
   <script type="importmap">
     {
       "imports": {
@@ -71,7 +72,7 @@
   </header>
 
   <!-- Main Workspace: Collapsible Drawer + MapLibre Map + Three.js 3D Studio -->
-  <main class="workspace" id="workspace">
+  <main class="workspace" id="workspace" data-mobile-tab="map">
     <!-- Left Collapsible Settings Drawer (340px) -->
     <aside class="sidebar" id="settings-drawer" aria-label="Параметры 3D-макета">
       <!-- 01. Frame Style & Typography -->
@@ -367,6 +368,13 @@
           <span id="phys-bed-text">Помещается на стол A1 (256×256 мм)</span>
         </div>
       </section>
+
+      <!-- Mobile-only bottom CTA inside Settings tab -->
+      <div class="mobile-settings-cta">
+        <button id="btn-generate-mobile" class="btn btn-primary mobile-cta-btn" type="button">
+          <span>Построить 3D-макет</span>
+        </button>
+      </div>
     </aside>
 
     <!-- Center MapLibre GL Studio Pane -->
@@ -506,6 +514,12 @@
       <footer class="viewer-footer">
         <div id="warnings-box" class="warnings-box hidden"></div>
 
+        <!-- Mobile-only thumb-friendly export actions -->
+        <div class="mobile-export-bar">
+          <button id="btn-dl-3mf-mobile" class="btn btn-accent" type="button" disabled>Скачать .3MF</button>
+          <button id="btn-dl-zip-mobile" class="btn btn-secondary" type="button" disabled>Скачать .ZIP</button>
+        </div>
+
         <div class="stats-grid">
           <div class="stat-box">
             <span class="stat-label">Габариты</span>
@@ -534,6 +548,40 @@
     </section>
   </main>
 
-  <script type="module" src="/static/app.js?v=4.0"></script>
+  <!-- Mobile Bottom Tab Bar (hidden on desktop > 920px) -->
+  <nav class="mobile-tabbar" id="mobile-tabbar" role="tablist" aria-label="Навигация студии">
+    <button type="button" class="mobile-tab active" data-tab="map" role="tab" aria-selected="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"></polygon>
+        <line x1="9" y1="3" x2="9" y2="18"></line>
+        <line x1="15" y1="6" x2="15" y2="21"></line>
+      </svg>
+      <span>Карта</span>
+    </button>
+    <button type="button" class="mobile-tab" data-tab="viewer" role="tab" aria-selected="false">
+      <span class="tab-icon-wrap">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2.8l8.2 4.7v9L12 21.2l-8.2-4.7v-9L12 2.8z"></path>
+          <polyline points="3.8 7.5 12 12.2 20.2 7.5"></polyline>
+          <line x1="12" y1="12.2" x2="12" y2="21.2"></line>
+        </svg>
+        <i id="mobile-3d-badge" class="mobile-tab-dot hidden" aria-hidden="true"></i>
+      </span>
+      <span>3D-макет</span>
+    </button>
+    <button type="button" class="mobile-tab" data-tab="settings" role="tab" aria-selected="false">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="4" y1="6" x2="20" y2="6"></line>
+        <line x1="4" y1="12" x2="20" y2="12"></line>
+        <line x1="4" y1="18" x2="20" y2="18"></line>
+        <circle cx="9" cy="6" r="2" fill="var(--bg-surface)"></circle>
+        <circle cx="15" cy="12" r="2" fill="var(--bg-surface)"></circle>
+        <circle cx="10" cy="18" r="2" fill="var(--bg-surface)"></circle>
+      </svg>
+      <span>Настройки</span>
+    </button>
+  </nav>
+
+  <script type="module" src="/static/app.js?v=4.2"></script>
 </body>
 </html>
