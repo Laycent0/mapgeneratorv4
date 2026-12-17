@@ -36,6 +36,8 @@ from app.main import app
 from app.mesh_builder import (
     FILAMENT_META,
     FRAME_DEPTH_MM,
+    MARKER_FOOTPRINT_XY_CLEARANCE_MM,
+    MARKER_ROOF_CLEARANCE_MM,
     NFC_COLLAR_TOP_Z_MM,
     NFC_COLLAR_WALL_MM,
     NFC_FRONT_PLATE_THICK_MM,
@@ -47,6 +49,7 @@ from app.mesh_builder import (
     NFC_XY_CLEARANCE_MM,
     TEXT_HEIGHT_MM,
     _backplate_width_mm,
+    _marker_footprint_2d,
     _rounded_rect,
     build_all_meshes,
 )
@@ -102,15 +105,21 @@ _MAP_CACHE: Dict[tuple, Any] = {}
 
 
 def get_map_2d(req: GenerateRequest):
+    nfc_uh = bool(req.nfc_enabled and req.nfc_placement == NfcPlacement.UNDER_HEART)
     key = (
         round(req.center_lat, 5),
         round(req.center_lon, 5),
         round(req.capture_size_m, 1),
         round(req.rotation_deg, 1),
         round(req.map_window_mm, 1),
+        round(req.building_height_mult, 2),
         req.map_mode.value,
         req.marker_style.value,
         req.show_heart,
+        round(req.heart_lat, 5) if req.heart_lat is not None else None,
+        round(req.heart_lon, 5) if req.heart_lon is not None else None,
+        round(req.heart_size_mm, 1),
+        nfc_uh,
     )
     if key not in _MAP_CACHE:
         _MAP_CACHE[key] = process_map_region(req)
@@ -1259,6 +1268,528 @@ def check_8_nfc_pocket_watertight_and_clearances() -> str:
     )
 
 
+def check_9_marker_pin_above_buildings_clearance() -> str:
+    """Verify marker pin & pedestal ALWAYS clear every building under/near the marker silhouette."""
+    from shapely.geometry import Point, box
+
+    from app.geo_processor import LocalProjection, ProcessedMap2D
+
+    # 1. Real Moscow city center with building_height_mult=2.0 (dense max-height buildings)
+    #    Place the heart directly on the centroid of the tallest building near center!
+    moscow_lat, moscow_lon = 55.7520, 37.6175
+    base_req = GenerateRequest(
+        center_lat=moscow_lat,
+        center_lon=moscow_lon,
+        capture_size_m=650.0,
+        building_height_mult=2.0,
+    )
+    m2d_probe = process_map_region(base_req)
+    assert len(m2d_probe.buildings) > 50, "Expected dense Moscow buildings"
+    # Pick tallest building safely within the interior (|x|,|y| <= 32 mm so heart isn't edge-clamped)
+    interior_bldgs = [
+        (p, h)
+        for p, h in m2d_probe.buildings
+        if abs(p.centroid.x) <= 32.0 and abs(p.centroid.y) <= 32.0
+    ]
+    assert interior_bldgs, "No interior Moscow buildings found"
+    tall_poly, _ = max(interior_bldgs, key=lambda x: (x[1], x[0].area))
+    proj = LocalProjection(moscow_lat, moscow_lon, 650.0, 110.0, 0.0)
+    h_lon, h_lat = proj.mm_to_lonlat(tall_poly.centroid.x, tall_poly.centroid.y)
+
+    cases = [
+        ("std_classic_14mm", MapMode.CLASSIC_BW, False, NfcPlacement.UNDER_HEART, 14.0, MarkerStyle.HEART_MODERN),
+        ("std_combo_24mm", MapMode.PARKS_BLUE_WATER, False, NfcPlacement.UNDER_HEART, 24.0, MarkerStyle.HEART_MODERN),
+        ("nfc_uh_classic_14mm", MapMode.CLASSIC_BW, True, NfcPlacement.UNDER_HEART, 14.0, MarkerStyle.HEART_MODERN),
+        ("nfc_uh_combo_24mm", MapMode.PARKS_BLUE_WATER, True, NfcPlacement.UNDER_HEART, 24.0, MarkerStyle.HEART_MODERN),
+        ("nfc_uh_pin_10mm", MapMode.BLUE_RIVERS, True, NfcPlacement.UNDER_HEART, 10.0, MarkerStyle.PIN_MINIMAL),
+        ("std_heart_10mm", MapMode.CLASSIC_BW, False, NfcPlacement.UNDER_HEART, 10.0, MarkerStyle.HEART_MODERN),
+    ]
+
+    min_clearance_seen = 999.0
+    max_heart_top_seen = 0.0
+    for tag, mode, nfc_on, nfc_place, h_size, m_style in cases:
+        req = GenerateRequest(
+            center_lat=moscow_lat,
+            center_lon=moscow_lon,
+            capture_size_m=650.0,
+            building_height_mult=2.0,
+            map_mode=mode,
+            nfc_enabled=nfc_on,
+            nfc_placement=nfc_place,
+            heart_lat=h_lat,
+            heart_lon=h_lon,
+            heart_size_mm=h_size,
+            marker_style=m_style,
+        )
+        m2d = process_map_region(req)
+        bundle = build_all_meshes(req, m2d)
+        for part in bundle.parts:
+            assert_mesh_valid(part.mesh, f"PinBldg/{tag}/{part.name}")
+
+        parts_map = {p.name: p for p in bundle.parts}
+        hp = parts_map["Heart_Pin"]
+        relief = parts_map["Map_Relief"]
+        hx, hy = m2d.heart_xy_mm
+        marker_fp = _marker_footprint_2d(h_size, m_style, hx=hx, hy=hy)
+        check_zone = marker_fp.buffer(MARKER_FOOTPRINT_XY_CLEARANCE_MM, quad_segs=16)
+
+        max_bldg_h = max(
+            (b_h for b_p, b_h in m2d.buildings if b_p.intersects(check_zone)),
+            default=0.0,
+        )
+        assert max_bldg_h >= 4.0, f"{tag}: expected tall building under marker, got {max_bldg_h}"
+
+        # Relief base Z is the lowest Z of Map_Relief (roads/buildings start at relief_base_z)
+        relief_base_z = float(relief.mesh.bounds[0][2])
+        map_preview_z = relief.preview_offset[2]
+        tallest_bldg_asm_z = map_preview_z + relief_base_z + max_bldg_h
+        heart_bot_asm_z = float(hp.mesh.bounds[0][2]) + hp.preview_offset[2]
+        heart_top_asm_z = float(hp.mesh.bounds[1][2]) + hp.preview_offset[2]
+
+        clearance = heart_bot_asm_z - tallest_bldg_asm_z
+        assert clearance >= MARKER_ROOF_CLEARANCE_MM - 1e-2, (
+            f"{tag}: Heart bottom Z={heart_bot_asm_z:.2f} only {clearance:.2f} mm above building Z={tallest_bldg_asm_z:.2f}"
+        )
+        assert heart_top_asm_z <= FRAME_DEPTH_MM + 0.05, (
+            f"{tag}: Heart top Z={heart_top_asm_z:.2f} exceeds frame depth {FRAME_DEPTH_MM}"
+        )
+
+        # Verify crush-rib peg rises 2.80 mm above heart_bot_asm_z (i.e. >= 3.60 mm above building roof!)
+        rv = relief.mesh.vertices
+        peg_verts = rv[np.hypot(rv[:, 0] - hx, rv[:, 1] - hy) <= 1.70]
+        assert len(peg_verts) > 0, f"{tag}: missing peg vertices at ({hx},{hy})"
+        peg_top_asm_z = float(peg_verts[:, 2].max()) + map_preview_z
+        assert abs((peg_top_asm_z - heart_bot_asm_z) - 2.80) < 0.05, (
+            f"{tag}: peg protrudes {peg_top_asm_z - heart_bot_asm_z:.2f} mm above pedestal (expected 2.80 mm)"
+        )
+        assert peg_top_asm_z >= tallest_bldg_asm_z + 3.55, (
+            f"{tag}: peg top Z={peg_top_asm_z:.2f} too close to building Z={tallest_bldg_asm_z:.2f}"
+        )
+
+        min_clearance_seen = min(min_clearance_seen, clearance)
+        max_heart_top_seen = max(max_heart_top_seen, heart_top_asm_z)
+
+    # 2. Synthetic adjacent-building stress test: pin at (0,0) in open street,
+    #    tall 6.2 mm building starts at x = 4.0 mm (outside r=2.7 pedestal, INSIDE 14 mm heart!)
+    adj_bldg = box(4.0, -5.0, 14.0, 5.0)
+    synth_m2d = ProcessedMap2D(
+        window_mm=110.0,
+        water=None,
+        parks=None,
+        woods=None,
+        roads=None,
+        bridges=None,
+        buildings=[(adj_bldg, 6.2)],
+        heart_xy_mm=(0.0, 0.0),
+        buildings_count=1,
+        roads_count=0,
+        has_water=False,
+        has_parks=False,
+        parks_area_pct=0.0,
+        scale_ratio=5909,
+        two_story_mm=3.2,
+        street_width_mm=0.85,
+        warnings=[],
+    )
+    synth_req = GenerateRequest(heart_size_mm=14.0, marker_style=MarkerStyle.HEART_MODERN)
+    synth_bundle = build_all_meshes(synth_req, synth_m2d)
+    for part in synth_bundle.parts:
+        assert_mesh_valid(part.mesh, f"AdjBldg/{part.name}")
+    s_parts = {p.name: p for p in synth_bundle.parts}
+    s_hp = s_parts["Heart_Pin"]
+    s_relief = s_parts["Map_Relief"]
+    adj_bldg_asm_z = s_relief.preview_offset[2] + float(s_relief.mesh.bounds[0][2]) + 6.2
+    adj_heart_bot_z = float(s_hp.mesh.bounds[0][2]) + s_hp.preview_offset[2]
+    assert adj_heart_bot_z >= adj_bldg_asm_z + MARKER_ROOF_CLEARANCE_MM - 1e-2, (
+        f"Adjacent building collision! heart_bot={adj_heart_bot_z:.2f}, bldg_top={adj_bldg_asm_z:.2f}"
+    )
+
+    # 3. Verify 10 mm small heart bore is completely enclosed with >= 0.85 mm printable wall
+    small_h = _marker_footprint_2d(10.0, MarkerStyle.HEART_MODERN)
+    min_wall_dist = small_h.exterior.distance(Point(0.0, 0.0))
+    assert min_wall_dist - 1.75 >= 0.80, (
+        f"10 mm heart chamfer wall too thin: {min_wall_dist - 1.75:.2f} mm (dist={min_wall_dist:.2f})"
+    )
+    bore_diff = small_h.difference(Point(0.0, 0.0).buffer(1.75, quad_segs=24))
+    assert bore_diff.geom_type == "Polygon" and len(bore_diff.interiors) == 1, (
+        f"10 mm heart entry chamfer broke through outer wall: {bore_diff.geom_type}"
+    )
+
+    # 4. Verify 130 mm large frame splits Plate 1 into 01a_Рамка.3mf + 01b_Крышка.3mf inside A1 256x256 bed
+    req_130 = GenerateRequest(
+        center_lat=LOCATIONS["spb"]["center_lat"],
+        center_lon=LOCATIONS["spb"]["center_lon"],
+        capture_size_m=650.0,
+        map_window_mm=130.0,
+        include_backplate=True,
+    )
+    b_130 = build_all_meshes(req_130, get_map_2d(req_130))
+    zip_130 = build_stl_zip_bytes(b_130, req_130)
+    with zipfile.ZipFile(io.BytesIO(zip_130), "r") as zf:
+        n130 = set(zf.namelist())
+        assert "01a_Рамка.3mf" in n130 and "01b_Крышка.3mf" in n130, (
+            f"130 mm ZIP did not split oversized Plate 1: {sorted(n130)}"
+        )
+        assert "01_Рамка_и_Крышка.3mf" not in n130
+
+    return (
+        f"6 Moscow skyscraper cases + adjacent-building + 10 mm wall ({min_wall_dist - 1.75:.2f} mm) + 130 mm A1 plate split PASS: "
+        f"min roof clearance={min_clearance_seen:.2f} mm, max Heart top={max_heart_top_seen:.2f} mm <= {FRAME_DEPTH_MM:.1f} mm"
+    )
+
+
+def _extract_3mf_bed_bounds(threemf_bytes: bytes, label: str) -> tuple[float, float, float, float]:
+    """Parse 3D/3dmodel.model vertices + build item transforms and return (min_x, min_y, max_x, max_y)."""
+    ns = {"m": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
+    with zipfile.ZipFile(io.BytesIO(threemf_bytes), "r") as zf:
+        root = ET.fromstring(zf.read("3D/3dmodel.model").decode("utf-8"))
+
+    obj_bounds: Dict[str, tuple[float, float, float, float]] = {}
+    obj_components: Dict[str, List[str]] = {}
+    for obj in root.findall(".//m:resources/m:object", ns):
+        oid = obj.attrib["id"]
+        mesh_el = obj.find("m:mesh", ns)
+        if mesh_el is not None:
+            xs = [float(v.attrib["x"]) for v in mesh_el.findall("m:vertices/m:vertex", ns)]
+            ys = [float(v.attrib["y"]) for v in mesh_el.findall("m:vertices/m:vertex", ns)]
+            assert xs and ys, f"{label}: object {oid} has empty vertices"
+            obj_bounds[oid] = (min(xs), min(ys), max(xs), max(ys))
+        else:
+            comps = [c.attrib["objectid"] for c in obj.findall("m:components/m:component", ns)]
+            obj_components[oid] = comps
+
+    min_x, min_y = float("inf"), float("inf")
+    max_x, max_y = float("-inf"), float("-inf")
+    items = root.findall(".//m:build/m:item", ns)
+    assert items, f"{label}: no <item> entries in <build>"
+    for item in items:
+        oid = item.attrib["objectid"]
+        tf_vals = [float(x) for x in item.attrib.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0").split()]
+        assert len(tf_vals) == 12, f"{label}: unexpected 3MF transform length {len(tf_vals)}"
+        tx, ty = tf_vals[9], tf_vals[10]
+        child_ids = obj_components.get(oid, [oid])
+        for cid in child_ids:
+            bx0, by0, bx1, by1 = obj_bounds[cid]
+            min_x = min(min_x, bx0 + tx)
+            min_y = min(min_y, by0 + ty)
+            max_x = max(max_x, bx1 + tx)
+            max_y = max(max_y, by1 + ty)
+    return min_x, min_y, max_x, max_y
+
+
+def check_10_max_frame_flagship() -> str:
+    """Verify flagship MAX frame (190 mm window, full Bambu A1 bed) geometry, NFC, plates, pin & Vercel limits."""
+    from app.geo_processor import LocalProjection
+
+    spb = LOCATIONS["spb"]
+    gorky = LOCATIONS["gorky_park"]
+
+    # 1. Both frame styles at MAX size (190 mm): exact dims, watertightness, 28 mm nail slot, 8 backplate pads
+    style_expected = [
+        (FrameStyle.GALLERY_MINIMAL, 220.0, 244.0, -11.0),
+        (FrameStyle.SYMMETRIC_MINIMAL, 220.0, 230.0, 0.0),
+    ]
+    for fstyle, exp_w, exp_h, exp_cy in style_expected:
+        req = GenerateRequest(
+            center_lat=spb["center_lat"],
+            center_lon=spb["center_lon"],
+            capture_size_m=900.0,
+            map_window_mm=190.0,
+            frame_style=fstyle,
+            include_backplate=True,
+            heart_size_mm=24.0,
+        )
+        bundle = build_all_meshes(req, get_map_2d(req))
+        label = f"MAX({fstyle.value})"
+        assert (bundle.frame_outer_width_mm, bundle.frame_outer_height_mm, bundle.frame_depth_mm) == (
+            exp_w,
+            exp_h,
+            FRAME_DEPTH_MM,
+        ), f"{label}: dims {bundle.frame_outer_width_mm}x{bundle.frame_outer_height_mm}x{bundle.frame_depth_mm} != {exp_w}x{exp_h}x{FRAME_DEPTH_MM}"
+        assert abs(bundle.frame_cy_mm - exp_cy) < 0.01, f"{label}: cy={bundle.frame_cy_mm} != {exp_cy}"
+        assert abs(bundle.map_tile_mm - 194.0) < 0.01, f"{label}: map_tile_mm={bundle.map_tile_mm}"
+        assert abs(bundle.backplate_mm - 196.74) < 0.01, f"{label}: backplate_mm={bundle.backplate_mm}"
+        assert bundle.fits_a1_bed is True, f"{label}: fits_a1_bed must be True"
+
+        for part in bundle.parts:
+            assert_mesh_valid(part.mesh, f"{label}/{part.name}")
+            assert part.extruder_slot in (1, 2, 3, 4), f"{label}/{part.name}: bad slot {part.extruder_slot}"
+            assert part.mesh.extents[0] <= 250.0 and part.mesh.extents[1] <= 250.0, (
+                f"{label}/{part.name}: exceeds 250 mm ({part.mesh.extents[:2]})"
+            )
+
+        parts_map = {p.name: p for p in bundle.parts}
+        fb_ext = parts_map["Frame_Body"].mesh.extents
+        assert abs(fb_ext[0] - exp_w) < 0.05 and abs(fb_ext[1] - exp_h) < 0.05 and abs(fb_ext[2] - FRAME_DEPTH_MM) < 0.05, (
+            f"{label}: Frame_Body extents {fb_ext} != {exp_w}x{exp_h}x{FRAME_DEPTH_MM}"
+        )
+
+        # Verify reinforced 28 mm rear nail slot at y_slot_c = 98.62 + 5.0 = 103.62
+        fb_v = parts_map["Frame_Body"].mesh.vertices
+        slot_v = fb_v[(fb_v[:, 2] <= 0.1) & (fb_v[:, 1] >= 102.0) & (fb_v[:, 1] <= 105.2)]
+        assert len(slot_v) > 0, f"{label}: missing reinforced rear nail slot vertices"
+        slot_span_x = float(slot_v[:, 0].max() - slot_v[:, 0].min())
+        assert abs(slot_span_x - 28.0) < 0.2, f"{label}: nail slot width {slot_span_x:.2f} != 28.0 mm"
+
+        # Verify 8 internal spacer pads on Frame_Backplate (4 corners + 4 mid-edges at offset=79.8 mm)
+        bp_v = parts_map["Frame_Backplate"].mesh.vertices
+        pad_top_v = bp_v[bp_v[:, 2] >= float(bp_v[:, 2].max()) - 0.05]
+        off = 190.0 * 0.42
+        for px, py in (
+            (-off, -off), (off, -off), (-off, off), (off, off),
+            (0.0, off), (0.0, -off), (off, 0.0), (-off, 0.0),
+        ):
+            near = np.hypot(pad_top_v[:, 0] - px, pad_top_v[:, 1] - py) <= 3.7
+            assert int(near.sum()) >= 12, f"{label}: missing backplate spacer pad at ({px:.1f},{py:.1f})"
+
+        _check_all_in_one_bed_non_overlap(bundle, label)
+
+    # 2. All 3 NFC placements at MAX size: UNDER_HEART, FRONT (20/25/30 mm x both styles), BACK
+    req_max_uh = GenerateRequest(
+        center_lat=gorky["center_lat"],
+        center_lon=gorky["center_lon"],
+        capture_size_m=900.0,
+        map_window_mm=190.0,
+        frame_style=FrameStyle.GALLERY_MINIMAL,
+        map_mode=MapMode.PARKS_BLUE_WATER,
+        nfc_enabled=True,
+        nfc_placement=NfcPlacement.UNDER_HEART,
+        nfc_diameter_mm=25.0,
+        include_backplate=True,
+    )
+    b_max_uh = build_all_meshes(req_max_uh, get_map_2d(req_max_uh))
+    assert b_max_uh.fits_a1_bed is True
+    assert (b_max_uh.frame_outer_width_mm, b_max_uh.frame_outer_height_mm) == (220.0, 244.0)
+    assert b_max_uh.nfc_pause_layer == NFC_UNDER_HEART_PAUSE_LAYER == 9
+    for part in b_max_uh.parts:
+        assert_mesh_valid(part.mesh, f"MAX_NFC_UH/{part.name}")
+        assert part.mesh.extents[0] <= 250.0 and part.mesh.extents[1] <= 250.0
+
+    front_max_matrix = [
+        (FrameStyle.GALLERY_MINIMAL, 20.0, 220.0, 244.0, 32.40),
+        (FrameStyle.GALLERY_MINIMAL, 25.0, 220.0, 244.0, 32.40),
+        (FrameStyle.GALLERY_MINIMAL, 30.0, 220.0, 244.0, 32.40),
+        (FrameStyle.SYMMETRIC_MINIMAL, 20.0, 220.0, 236.0, 22.20),
+        (FrameStyle.SYMMETRIC_MINIMAL, 25.0, 220.0, 241.0, 27.20),
+        (FrameStyle.SYMMETRIC_MINIMAL, 30.0, 220.0, 246.0, 32.20),
+    ]
+    worst_sym_req = None
+    worst_sym_bundle = None
+    gal_front_req = None
+    gal_front_bundle = None
+    for fstyle, diam, exp_w, exp_h, exp_hrab in front_max_matrix:
+        req_f = GenerateRequest(
+            center_lat=gorky["center_lat"],
+            center_lon=gorky["center_lon"],
+            capture_size_m=900.0,
+            map_window_mm=190.0,
+            frame_style=fstyle,
+            map_mode=MapMode.PARKS_BLUE_WATER,
+            frame_color=FilamentColor.BROWN,
+            marker_color=FilamentColor.RED,
+            heart_size_mm=32.0,
+            nfc_enabled=True,
+            nfc_placement=NfcPlacement.FRONT,
+            nfc_diameter_mm=diam,
+            nfc_icon_mark=True,
+            include_backplate=True,
+        )
+        b_f = build_all_meshes(req_f, get_map_2d(req_f))
+        label = f"MAX_NFC_FRONT({fstyle.value},d={diam})"
+        assert (b_f.frame_outer_width_mm, b_f.frame_outer_height_mm) == (exp_w, exp_h), (
+            f"{label}: {b_f.frame_outer_width_mm}x{b_f.frame_outer_height_mm} != {exp_w}x{exp_h}"
+        )
+        assert abs(b_f.nfc_plate_h_mm - exp_hrab) < 0.01, (
+            f"{label}: nfc_plate_h_mm={b_f.nfc_plate_h_mm} != {exp_hrab}"
+        )
+        assert b_f.fits_a1_bed is True
+        for part in b_f.parts:
+            assert_mesh_valid(part.mesh, f"{label}/{part.name}")
+            assert part.extruder_slot in (1, 2, 3, 4)
+            assert part.mesh.extents[0] <= 248.05 and part.mesh.extents[1] <= 248.05, (
+                f"{label}/{part.name}: extents {part.mesh.extents[:2]} exceed 248 mm"
+            )
+        _check_all_in_one_bed_non_overlap(b_f, label)
+        if fstyle == FrameStyle.SYMMETRIC_MINIMAL and diam == 30.0:
+            worst_sym_req, worst_sym_bundle = req_f, b_f
+        if fstyle == FrameStyle.GALLERY_MINIMAL and diam == 25.0:
+            gal_front_req, gal_front_bundle = req_f, b_f
+
+    req_max_back = GenerateRequest(
+        center_lat=spb["center_lat"],
+        center_lon=spb["center_lon"],
+        capture_size_m=900.0,
+        map_window_mm=190.0,
+        map_mode=MapMode.PARKS_BLUE_WATER,
+        nfc_enabled=True,
+        nfc_placement=NfcPlacement.BACK,
+        nfc_diameter_mm=30.0,
+        nfc_icon_mark=True,
+        include_backplate=True,
+    )
+    b_max_back = build_all_meshes(req_max_back, get_map_2d(req_max_back))
+    assert b_max_back.fits_a1_bed is True
+    for part in b_max_back.parts:
+        assert_mesh_valid(part.mesh, f"MAX_NFC_BACK/{part.name}")
+        assert part.mesh.extents[0] <= 250.0 and part.mesh.extents[1] <= 250.0
+    map_bot_z = min(
+        float(p.mesh.bounds[0][2]) + p.preview_offset[2]
+        for p in b_max_back.parts
+        if p.assembly == "map"
+    )
+    assert map_bot_z - NFC_COLLAR_TOP_Z_MM >= 1.80 - 1e-3
+
+    # 3. Verify EVERY individual plate .3mf inside _PACK.zip sits strictly inside [4.0, 252.0] x [4.0, 252.0]
+    min_bed_margin = 999.0
+    plate_report: List[str] = []
+    for pack_tag, p_req, p_bundle in (
+        ("MAX_GAL_25", gal_front_req, gal_front_bundle),
+        ("MAX_SYM_30", worst_sym_req, worst_sym_bundle),
+    ):
+        assert p_req is not None and p_bundle is not None
+        pack_zip = build_stl_zip_bytes(p_bundle, p_req)
+        with zipfile.ZipFile(io.BytesIO(pack_zip), "r") as zf:
+            names = set(zf.namelist())
+            expected_plates = {
+                "01a_Рамка.3mf",
+                "01b_Крышка.3mf",
+                "02_Карта.3mf",
+                "03_Метка.3mf",
+                "04_Плашка_NFC.3mf",
+            }
+            assert expected_plates.issubset(names), f"{pack_tag}: missing plates {expected_plates - names}"
+            assert "01_Рамка_и_Крышка.3mf" not in names, f"{pack_tag}: oversized Plate 1 must be split"
+
+            for p_name in sorted(expected_plates):
+                raw_3mf = zf.read(p_name)
+                _extract_3mf_extruders(raw_3mf, f"{pack_tag}/{p_name}")
+                x0, y0, x1, y1 = _extract_3mf_bed_bounds(raw_3mf, f"{pack_tag}/{p_name}")
+                assert x0 >= 4.0 and y0 >= 4.0 and x1 <= 252.0 and y1 <= 252.0, (
+                    f"{pack_tag}/{p_name}: bed bounds [{x0:.2f}..{x1:.2f}] x [{y0:.2f}..{y1:.2f}] "
+                    "violate [4.0, 252.0] Bambu A1 safe bed zone"
+                )
+                margin = min(x0, y0, 256.0 - x1, 256.0 - y1)
+                min_bed_margin = min(min_bed_margin, margin)
+                if pack_tag == "MAX_SYM_30":
+                    plate_report.append(f"{p_name}=[{x0:.1f}..{x1:.1f}]×[{y0:.1f}..{y1:.1f}]")
+
+            guide = zf.read("ИНСТРУКЦИЯ_ПЕЧАТИ_BAMBU_A1.txt").decode("utf-8")
+            assert "РАМКА МАКС" in guide and "PEI" in guide and "28 мм" in guide, (
+                f"{pack_tag}: missing MAX print tips in guide"
+            )
+            low_g = guide.lower()
+            for bad in FORBIDDEN_SUBSTRINGS:
+                assert bad not in low_g, f"{pack_tag}: forbidden string '{bad}' in guide"
+
+    # 4. Heart pin (max 32 mm) above tall Moscow buildings at MAX size (standard & UNDER_HEART NFC)
+    moscow_lat, moscow_lon = 55.7520, 37.6175
+    probe_req = GenerateRequest(
+        center_lat=moscow_lat,
+        center_lon=moscow_lon,
+        capture_size_m=900.0,
+        map_window_mm=190.0,
+        building_height_mult=2.0,
+    )
+    m2d_probe = get_map_2d(probe_req)
+    interior = [
+        (p, h) for p, h in m2d_probe.buildings if abs(p.centroid.x) <= 55.0 and abs(p.centroid.y) <= 55.0
+    ]
+    assert interior, "No interior Moscow buildings at MAX size"
+    tall_poly, _ = max(interior, key=lambda x: (x[1], x[0].area))
+    proj = LocalProjection(moscow_lat, moscow_lon, 900.0, 190.0, 0.0)
+    h_lon, h_lat = proj.mm_to_lonlat(tall_poly.centroid.x, tall_poly.centroid.y)
+
+    min_pin_clear = 999.0
+    max_pin_top = 0.0
+    for nfc_on in (False, True):
+        req_pin = GenerateRequest(
+            center_lat=moscow_lat,
+            center_lon=moscow_lon,
+            capture_size_m=900.0,
+            map_window_mm=190.0,
+            building_height_mult=2.0,
+            map_mode=MapMode.PARKS_BLUE_WATER,
+            nfc_enabled=nfc_on,
+            nfc_placement=NfcPlacement.UNDER_HEART,
+            heart_lat=h_lat,
+            heart_lon=h_lon,
+            heart_size_mm=32.0,
+            marker_style=MarkerStyle.HEART_MODERN,
+        )
+        m2d_pin = get_map_2d(req_pin)
+        b_pin = build_all_meshes(req_pin, m2d_pin)
+        for part in b_pin.parts:
+            assert_mesh_valid(part.mesh, f"MAX_MOSCOW_PIN(nfc={nfc_on})/{part.name}")
+        pm = {p.name: p for p in b_pin.parts}
+        hp = pm["Heart_Pin"]
+        relief = pm["Map_Relief"]
+        hx, hy = m2d_pin.heart_xy_mm
+        check_zone = _marker_footprint_2d(32.0, MarkerStyle.HEART_MODERN, hx=hx, hy=hy).buffer(
+            MARKER_FOOTPRINT_XY_CLEARANCE_MM, quad_segs=16
+        )
+        max_bldg_h = max((h for p, h in m2d_pin.buildings if p.intersects(check_zone)), default=0.0)
+        assert max_bldg_h >= 4.0, f"MAX Moscow pin: expected tall building, got {max_bldg_h}"
+        tallest_z = relief.preview_offset[2] + float(relief.mesh.bounds[0][2]) + max_bldg_h
+        heart_bot = float(hp.mesh.bounds[0][2]) + hp.preview_offset[2]
+        heart_top = float(hp.mesh.bounds[1][2]) + hp.preview_offset[2]
+        clear = heart_bot - tallest_z
+        assert clear >= MARKER_ROOF_CLEARANCE_MM - 1e-2, (
+            f"MAX Moscow pin clearance {clear:.2f} < {MARKER_ROOF_CLEARANCE_MM}"
+        )
+        assert heart_top <= FRAME_DEPTH_MM + 0.05, (
+            f"MAX Moscow pin top {heart_top:.2f} > {FRAME_DEPTH_MM}"
+        )
+        min_pin_clear = min(min_pin_clear, clear)
+        max_pin_top = max(max_pin_top, heart_top)
+
+    # 5. Worst-case 2500 m Moscow panorama at MAX 190 mm via API (/api/preview, /api/export/3mf, /api/export/stl-zip < 4.5 MB)
+    client = TestClient(app)
+    vercel_limit = int(4.5 * 1024 * 1024)
+    pano_payload = {
+        "center_lat": moscow_lat,
+        "center_lon": moscow_lon,
+        "capture_size_m": 2500.0,
+        "map_window_mm": 190.0,
+        "frame_style": "gallery_minimal",
+        "map_mode": "parks_blue_water",
+        "frame_color": "black",
+        "text_color": "white",
+        "marker_color": "red",
+        "heart_size_mm": 32.0,
+        "nfc_enabled": True,
+        "nfc_placement": "front",
+        "nfc_diameter_mm": 25.0,
+        "include_backplate": True,
+        "top_text": "МОСКВА • ПАНОРАМА",
+        "bottom_text": "55°45'07\" N • 37°37'03\" E",
+    }
+    r_prev = client.post("/api/preview", json=pano_payload)
+    assert r_prev.status_code == 200, f"MAX /api/preview -> {r_prev.status_code}: {r_prev.text[:300]}"
+    prev_kb = round(len(r_prev.content) / 1024, 1)
+    assert len(r_prev.content) < vercel_limit, f"MAX /api/preview too large: {prev_kb} KB"
+    prev_j = r_prev.json()
+    assert prev_j["stats"]["fits_a1_bed"] is True
+    assert prev_j["stats"]["frame_outer_width_mm"] == 220.0
+    assert prev_j["stats"]["frame_outer_height_mm"] == 244.0
+    glb_raw = base64.b64decode(prev_j["glb_base64"])
+    assert glb_raw[:4] == b"glTF"
+
+    r_3mf = client.post("/api/export/3mf", json=pano_payload)
+    assert r_3mf.status_code == 200 and r_3mf.content[:2] == b"PK"
+    assert len(r_3mf.content) < vercel_limit, f"MAX /api/export/3mf too large: {len(r_3mf.content)}"
+
+    r_zip = client.post("/api/export/stl-zip", json=pano_payload)
+    assert r_zip.status_code == 200 and r_zip.content[:2] == b"PK"
+    assert len(r_zip.content) < vercel_limit, f"MAX /api/export/stl-zip too large: {len(r_zip.content)}"
+
+    return (
+        f"MAX 190mm PASS: Gallery 220×244 / Sym 220×230..246, 28mm slot + 8 pads, "
+        f"NFC (UH/Front 20-30/Back), all 5 plates strictly inside [4,252] (min margin={min_bed_margin:.1f}mm), "
+        f"Moscow 32mm heart clear={min_pin_clear:.2f}mm (top={max_pin_top:.2f}mm), "
+        f"2500m pano API preview={prev_kb} KB / 3mf={round(len(r_3mf.content)/1024,1)} KB / zip={round(len(r_zip.content)/1024,1)} KB (<4.5 MB)"
+    )
+
+
 def main() -> int:
     checks = [
         ("1. Old directories & scaffold files", check_1_old_dirs_untouched),
@@ -1269,6 +1800,8 @@ def main() -> int:
         ("6. Strict AMS Lite 4-slot .3mf & _PACK.zip", check_6_strict_ams_lite_4_slot_3mf_and_zip),
         ("7. VERCEL=1 stateless API & JS syntax", check_7_vercel_stateless_and_js_syntax),
         ("8. NFC tag pocket watertightness, clearances & exports", check_8_nfc_pocket_watertight_and_clearances),
+        ("9. Heart pin clearance above buildings & 8 mm bore", check_9_marker_pin_above_buildings_clearance),
+        ("10. Flagship MAX frame (190mm) A1 bed, NFC, pin & Vercel", check_10_max_frame_flagship),
     ]
 
     passed = 0

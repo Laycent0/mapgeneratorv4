@@ -175,7 +175,19 @@ def render_text_polygons(
     text_w = max(1, bbox[2] - bbox[0])
     text_h = max(1, bbox[3] - bbox[1])
 
+    # Cap raster canvas width to <= 4096 px so very long 55-60 char strings don't spike RAM/CPU
     pad = 24
+    max_canvas_w = 4096
+    eff_px_per_mm = px_per_mm
+    if text_w + pad * 2 > max_canvas_w:
+        shrink = (max_canvas_w - pad * 2) / float(text_w)
+        font_px = max(24, int(round(font_px * shrink)))
+        eff_px_per_mm = px_per_mm * shrink
+        font = _load_font(font_key, font_px)
+        bbox = probe_draw.textbbox((0, 0), cleaned, font=font)
+        text_w = max(1, bbox[2] - bbox[0])
+        text_h = max(1, bbox[3] - bbox[1])
+
     canvas_w = text_w + pad * 2
     canvas_h = text_h + pad * 2
     img = Image.new("L", (canvas_w, canvas_h), 0)
@@ -188,7 +200,7 @@ def render_text_polygons(
     cg = contourpy.contour_generator(z=arr, fill_type=contourpy.FillType.OuterOffset)
     points_list, offsets_list = cg.filled(0.48, 2.0)
 
-    inv_scale = 1.0 / px_per_mm
+    inv_scale = 1.0 / eff_px_per_mm
     polys: List[Polygon] = []
     for pts, offs in zip(points_list, offsets_list):
         if len(offs) < 2:

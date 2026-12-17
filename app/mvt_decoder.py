@@ -6,7 +6,9 @@ import gzip
 import math
 import os
 import struct
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -28,7 +30,12 @@ TILE_CACHE_DIR = (
 
 _cached_template: Optional[str] = None
 _cached_template_ts: float = 0.0
+_cached_template_ttl: float = 3600.0
 _TEMPLATE_TTL_SEC = 3600.0
+_FALLBACK_TEMPLATE_TTL_SEC = 60.0
+_TEMPLATE_LOCK = threading.Lock()
+_SHARED_CLIENT: Optional[httpx.Client] = None
+_SHARED_CLIENT_LOCK = threading.Lock()
 
 
 def create_ipv4_client(timeout: float = 12.0) -> httpx.Client:
@@ -37,40 +44,57 @@ def create_ipv4_client(timeout: float = 12.0) -> httpx.Client:
         "timeout": timeout,
         "headers": {"User-Agent": USER_AGENT},
         "follow_redirects": True,
+        "limits": httpx.Limits(max_connections=16, max_keepalive_connections=8),
     }
     if os.name == "nt":
         kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
     return httpx.Client(**kwargs)
 
 
+def _get_shared_client() -> httpx.Client:
+    global _SHARED_CLIENT
+    with _SHARED_CLIENT_LOCK:
+        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+            _SHARED_CLIENT = create_ipv4_client(timeout=15.0)
+        return _SHARED_CLIENT
+
+
 def get_tile_template(force_refresh: bool = False) -> str:
     """Fetch and cache the current OpenFreeMap MVT URL template."""
-    global _cached_template, _cached_template_ts
+    global _cached_template, _cached_template_ts, _cached_template_ttl
     now = time.time()
-    if (
-        not force_refresh
-        and _cached_template is not None
-        and (now - _cached_template_ts) < _TEMPLATE_TTL_SEC
-    ):
-        return _cached_template
-
-    try:
-        with create_ipv4_client(timeout=10.0) as client:
-            resp = client.get(TILEJSON_URL)
-            resp.raise_for_status()
-            data = resp.json()
-            tiles = data.get("tiles") or []
-            if tiles:
-                _cached_template = str(tiles[0])
-                _cached_template_ts = now
-                return _cached_template
-    except Exception:
-        if _cached_template:
+    with _TEMPLATE_LOCK:
+        if (
+            not force_refresh
+            and _cached_template is not None
+            and (now - _cached_template_ts) < _cached_template_ttl
+        ):
             return _cached_template
 
-    _cached_template = DEFAULT_TILE_TEMPLATE
-    _cached_template_ts = now
-    return _cached_template
+    fetched: Optional[str] = None
+    try:
+        client = _get_shared_client()
+        resp = client.get(TILEJSON_URL, timeout=10.0)
+        resp.raise_for_status()
+        data = resp.json()
+        tiles = data.get("tiles") or []
+        if tiles:
+            fetched = str(tiles[0])
+    except Exception:
+        fetched = None
+
+    with _TEMPLATE_LOCK:
+        if fetched:
+            _cached_template = fetched
+            _cached_template_ts = now
+            _cached_template_ttl = _TEMPLATE_TTL_SEC
+            return _cached_template
+        if _cached_template:
+            return _cached_template
+        _cached_template = DEFAULT_TILE_TEMPLATE
+        _cached_template_ts = now
+        _cached_template_ttl = _FALLBACK_TEMPLATE_TTL_SEC
+        return _cached_template
 
 
 def lonlat_to_tile(lon: float, lat: float, z: int) -> Tuple[int, int]:
@@ -96,9 +120,21 @@ def tile_xy_to_lonlat(
     return lon, lat
 
 
+def _tile_cache_path(z: int, x: int, y: int) -> Path:
+    return TILE_CACHE_DIR / f"{z}_{x}_{y}.pbf"
+
+
+def evict_tile_cache(z: int, x: int, y: int) -> None:
+    """Remove a potentially corrupted cached tile file safely."""
+    try:
+        _tile_cache_path(z, x, y).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def fetch_tile_bytes(z: int, x: int, y: int) -> bytes:
-    """Download a zoom-14 PBF tile with disk caching (safe on read-only serverless FS)."""
-    cache_path = TILE_CACHE_DIR / f"{z}_{x}_{y}.pbf"
+    """Download a zoom-14 PBF tile with atomic disk caching (safe on concurrent & serverless FS)."""
+    cache_path = _tile_cache_path(z, x, y)
     try:
         if cache_path.exists() and cache_path.stat().st_size > 0:
             return cache_path.read_bytes()
@@ -107,26 +143,34 @@ def fetch_tile_bytes(z: int, x: int, y: int) -> bytes:
 
     template = get_tile_template()
     url = template.format(z=z, x=x, y=y)
-    with create_ipv4_client(timeout=15.0) as client:
+    client = _get_shared_client()
+    resp = client.get(url)
+    if resp.status_code == 404:
+        template = get_tile_template(force_refresh=True)
+        url = template.format(z=z, x=x, y=y)
         resp = client.get(url)
-        if resp.status_code == 404:
-            template = get_tile_template(force_refresh=True)
-            url = template.format(z=z, x=x, y=y)
-            resp = client.get(url)
-        if resp.status_code in (204, 404):
-            return b""
-        resp.raise_for_status()
-        raw = resp.content
+    if resp.status_code in (204, 404):
+        return b""
+    resp.raise_for_status()
+    raw = resp.content
 
     if raw[:2] == b"\x1f\x8b":
         raw = gzip.decompress(raw)
 
     if raw:
+        tmp_path: Optional[Path] = None
         try:
             TILE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            cache_path.write_bytes(raw)
+            tmp_path = TILE_CACHE_DIR / f"{z}_{x}_{y}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp_path.write_bytes(raw)
+            os.replace(tmp_path, cache_path)
+            tmp_path = None
         except OSError:
-            pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     return raw
 
 

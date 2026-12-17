@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#ffffff" id="meta-theme-color" />
   <title>MapFrame Studio v4 — 3D-генератор архитектурных карт</title>
   <link rel="stylesheet" href="/static/vendor/maplibre-gl.css" />
-  <link rel="stylesheet" href="/static/style.css?v=4.5" />
+  <link rel="stylesheet" href="/static/style.css?v=4.7" />
   <script type="importmap">
     {
       "imports": {
@@ -45,14 +45,14 @@
       <div class="header-divider" aria-hidden="true"></div>
 
       <div class="theme-switch" id="header-theme-switch" role="group" aria-label="Тема карты">
-        <button type="button" class="theme-opt active" data-map-theme="light">
+        <button type="button" class="theme-opt active" data-map-theme="light" aria-label="Светлая тема">
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
             <circle cx="8" cy="8" r="3"></circle>
             <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"></path>
           </svg>
           <span>Светлая</span>
         </button>
-        <button type="button" class="theme-opt" data-map-theme="dark">
+        <button type="button" class="theme-opt" data-map-theme="dark" aria-label="Тёмная тема карты">
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
             <path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z"></path>
           </svg>
@@ -98,9 +98,9 @@
           <input type="text" id="inp-top-text" value="САНКТ-ПЕТЕРБУРГ" maxlength="55" autocomplete="off" />
         </label>
 
-        <label class="field-label">
+        <div class="field-label">
           <div class="label-with-btn">
-            <span>Подзаголовок / координаты</span>
+            <label for="inp-bottom-text">Подзаголовок / координаты</label>
             <span class="quick-fill-btns">
               <button id="btn-fill-coords" class="link-btn" type="button">Координаты</button>
               <span class="btn-sep">•</span>
@@ -108,44 +108,44 @@
             </span>
           </div>
           <input type="text" id="inp-bottom-text" value="59°56'38&quot; N • 30°18'23&quot; E" maxlength="55" autocomplete="off" />
-        </label>
+        </div>
 
         <div class="field-label">
           <span>Шрифт заголовка (живое превью)</span>
           <div id="font-grid" class="font-grid" role="radiogroup" aria-label="Шрифт заголовка">
-            <button type="button" class="font-card active" data-font="modern" aria-checked="true">
+            <button type="button" class="font-card active" data-font="modern" role="radio" aria-checked="true">
               <span class="font-sample" style="font-family: 'MF_modern', sans-serif;">САНКТ-ПЕТЕРБУРГ</span>
               <span class="font-name">Montserrat</span>
             </button>
-            <button type="button" class="font-card" data-font="oswald" aria-checked="false">
+            <button type="button" class="font-card" data-font="oswald" role="radio" aria-checked="false">
               <span class="font-sample" style="font-family: 'MF_oswald', sans-serif;">САНКТ-ПЕТЕРБУРГ</span>
               <span class="font-name">Oswald</span>
             </button>
-            <button type="button" class="font-card" data-font="classic" aria-checked="false">
+            <button type="button" class="font-card" data-font="classic" role="radio" aria-checked="false">
               <span class="font-sample" style="font-family: 'MF_classic', serif;">САНКТ-ПЕТЕРБУРГ</span>
               <span class="font-name">Georgia</span>
             </button>
-            <button type="button" class="font-card" data-font="comfortaa" aria-checked="false">
+            <button type="button" class="font-card" data-font="comfortaa" role="radio" aria-checked="false">
               <span class="font-sample" style="font-family: 'MF_comfortaa', sans-serif;">САНКТ-ПЕТЕРБУРГ</span>
               <span class="font-name">Comfortaa</span>
             </button>
-            <button type="button" class="font-card" data-font="russo" aria-checked="false">
+            <button type="button" class="font-card" data-font="russo" role="radio" aria-checked="false">
               <span class="font-sample" style="font-family: 'MF_russo', sans-serif;">САНКТ-ПЕТЕРБУРГ</span>
               <span class="font-name">Russo One</span>
             </button>
-            <button type="button" class="font-card" data-font="mono" aria-checked="false">
+            <button type="button" class="font-card" data-font="mono" role="radio" aria-checked="false">
               <span class="font-sample" style="font-family: 'MF_mono', monospace;">САНКТ-ПЕТЕРБУРГ</span>
               <span class="font-name">JetBrains Mono</span>
             </button>
-            <button type="button" class="font-card" data-font="pacifico" aria-checked="false">
+            <button type="button" class="font-card" data-font="pacifico" role="radio" aria-checked="false">
               <span class="font-sample" style="font-family: 'MF_pacifico', cursive;">САНКТ-ПЕТЕРБУРГ</span>
               <span class="font-name">Pacifico</span>
             </button>
-            <button type="button" class="font-card" data-font="caveat" aria-checked="false">
+            <button type="button" class="font-card" data-font="caveat" role="radio" aria-checked="false">
               <span class="font-sample" style="font-family: 'MF_caveat', cursive;">САНКТ-ПЕТЕРБУРГ</span>
               <span class="font-name">Caveat</span>
             </button>
-            <button type="button" class="font-card" data-font="romantic" aria-checked="false">
+            <button type="button" class="font-card" data-font="romantic" role="radio" aria-checked="false">
               <span class="font-sample" style="font-family: 'MF_romantic', cursive;">САНКТ-ПЕТЕРБУРГ</span>
               <span class="font-name">Lobster</span>
             </button>
@@ -187,7 +187,7 @@
             data-preset="blue_embankment"
             data-frame="black" data-text="white" data-marker="red" data-mode="blue_rivers">
             <span class="mini-dots"><i style="background:#18181b"></i><i style="background:#2b9ed8"></i><i style="background:#d92027"></i></span>
-            <span>Голубая набережная</span>
+            <span>Набережная</span>
           </button>
           <button type="button" class="preset-chip"
             data-preset="park_walnut"
@@ -199,7 +199,7 @@
             data-preset="parks_blue_combo"
             data-frame="black" data-text="white" data-marker="blue" data-mode="parks_blue_water">
             <span class="mini-dots"><i style="background:#18181b"></i><i style="background:#2b9ed8"></i><i style="background:#0c6e58"></i><i style="background:#f4f4f5"></i></span>
-            <span>Парки + Голубая вода</span>
+            <span>Парки + Вода</span>
           </button>
         </div>
 
@@ -254,15 +254,15 @@
             </div>
           </div>
 
-          <div class="swatch-row">
+          <div class="swatch-row" id="swatch-row-marker">
             <span class="swatch-label">Метка</span>
             <div class="swatch-group" id="swatches-marker" data-role="marker_color">
-              <button type="button" class="swatch-btn" data-color="black" style="--sw:#18181b" title="Чёрный"></button>
-              <button type="button" class="swatch-btn swatch-light" data-color="white" style="--sw:#f4f4f5" title="Белый"></button>
-              <button type="button" class="swatch-btn" data-color="brown" style="--sw:#4a2c18" title="Орех"></button>
-              <button type="button" class="swatch-btn" data-color="emerald" style="--sw:#0c6e58" title="Изумруд"></button>
-              <button type="button" class="swatch-btn" data-color="blue" style="--sw:#2b9ed8" title="Голубой"></button>
-              <button type="button" class="swatch-btn active" data-color="red" style="--sw:#d92027" title="Красный"></button>
+              <button type="button" class="swatch-btn" data-color="black" style="--sw:#18181b" title="Чёрный" aria-label="Метка: Чёрный"></button>
+              <button type="button" class="swatch-btn swatch-light" data-color="white" style="--sw:#f4f4f5" title="Белый" aria-label="Метка: Белый"></button>
+              <button type="button" class="swatch-btn" data-color="brown" style="--sw:#4a2c18" title="Орех" aria-label="Метка: Орех"></button>
+              <button type="button" class="swatch-btn" data-color="emerald" style="--sw:#0c6e58" title="Изумруд" aria-label="Метка: Изумруд"></button>
+              <button type="button" class="swatch-btn" data-color="blue" style="--sw:#2b9ed8" title="Голубой" aria-label="Метка: Голубой"></button>
+              <button type="button" class="swatch-btn active" data-color="red" style="--sw:#d92027" title="Красный" aria-label="Метка: Красный"></button>
             </div>
           </div>
         </div>
@@ -274,7 +274,7 @@
             <input type="checkbox" id="inp-backplate" checked />
             <span>Задняя крышка в цвет рамки</span>
           </label>
-          <label class="checkbox-row">
+          <label class="checkbox-row" id="row-exclude-marker">
             <input type="checkbox" id="inp-exclude-marker" />
             <span>Без метки в .3MF (в запас)</span>
           </label>
@@ -310,7 +310,7 @@
         <div id="marker-controls">
           <label class="field-label">
             <span class="range-head">Размер метки <strong id="val-heart-size">14 мм</strong></span>
-            <input type="range" id="inp-heart-size" min="8" max="24" step="1" value="14" />
+            <input type="range" id="inp-heart-size" min="10" max="32" step="1" value="14" />
           </label>
         </div>
 
@@ -320,8 +320,10 @@
             <option value="90">90 мм — Компакт (106×124 мм)</option>
             <option value="110" selected>110 мм — Стандарт (126×144 мм)</option>
             <option value="130">130 мм — Крупная (146×164 мм)</option>
+            <option value="190">★ 190 мм — МАКС • ХИТ (220×244 мм • стол A1)</option>
           </select>
         </label>
+        <button id="btn-select-max" class="max-hit-pill" type="button" aria-pressed="false">★ МАКС • ХИТ (весь стол Bambu A1)</button>
 
         <label class="field-label">
           <span class="range-head">Высота зданий <strong id="val-bldg-mult">1.0×</strong></span>
@@ -356,7 +358,7 @@
               <div class="segmented segmented-3" id="nfc-placement-group">
                 <label class="seg-btn active">
                   <input type="radio" name="nfc_placement" value="under_heart" checked />
-                  <span>Под сердцем</span>
+                  <span id="nfc-under-heart-label">Под сердцем</span>
                 </label>
                 <label class="seg-btn">
                   <input type="radio" name="nfc_placement" value="front" />
@@ -418,11 +420,11 @@
           </div>
           <div class="phys-cell">
             <span class="phys-label">Дом 2 эт.</span>
-            <strong id="phys-two-story">1.22 мм</strong>
+            <strong id="phys-two-story">3.17 мм</strong>
           </div>
           <div class="phys-cell">
             <span class="phys-label">Улица</span>
-            <strong id="phys-street">1.35 мм</strong>
+            <strong id="phys-street">0.85 мм</strong>
           </div>
         </div>
 
@@ -509,7 +511,7 @@
       <div class="map-bottom-dock">
         <div class="dock-control">
           <span class="dock-label">Размер</span>
-          <input type="range" id="inp-capture" min="250" max="2000" step="25" value="650" aria-label="Размер захвата в метрах" />
+          <input type="range" id="inp-capture" min="250" max="2500" step="25" value="650" aria-label="Размер захвата в метрах" />
           <strong id="val-capture" class="dock-val">650 м</strong>
         </div>
 
@@ -647,6 +649,6 @@
     </button>
   </nav>
 
-  <script type="module" src="/static/app.js?v=4.5"></script>
+  <script type="module" src="/static/app.js?v=4.7"></script>
 </body>
 </html>

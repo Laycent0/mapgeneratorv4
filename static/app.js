@@ -20,6 +20,7 @@ const MAP_STYLES = {
 };
 
 const SLICE_MAX_MM = 18.8;
+const MAX_FRAME_THRESHOLD_MM = 160.0;
 
 const state = {
   centerLat: 59.9440,
@@ -36,16 +37,27 @@ const state = {
   textColor: 'white',
   markerColor: 'red',
   lastJobId: null,
+  lastPreviewPayloadKey: null,
   lastGlbBlobUrl: null,
   exploded: false,
   showA1Bed: false,
   sliceZ: SLICE_MAX_MM,
   nfcSlicePreviewZ: null,
   activeCameraView: 'iso',
+  frameCy: -7,
+  frameOuterW: 126,
+  frameOuterH: 144,
   isSyncingMapCenter: false,
   mobileTab: 'map',
   userOrbited: false,
+  lastMarkerKey: '',
 };
+
+let previewAbortCtrl = null;
+let previewSeq = 0;
+let searchAbortCtrl = null;
+let searchSeq = 0;
+let deferredSearchTimer = null;
 
 const MOBILE_MQ = window.matchMedia('(max-width: 920px)');
 function isMobileViewport() {
@@ -87,15 +99,18 @@ const el = {
   swatchesFrame: document.getElementById('swatches-frame'),
   swatchesText: document.getElementById('swatches-text'),
   swatchesMarker: document.getElementById('swatches-marker'),
+  swatchRowMarker: document.getElementById('swatch-row-marker'),
   contrastHint: document.getElementById('contrast-hint'),
   inpBackplate: document.getElementById('inp-backplate'),
   inpExcludeMarker: document.getElementById('inp-exclude-marker'),
+  rowExcludeMarker: document.getElementById('row-exclude-marker'),
   amsNoteBox: document.getElementById('ams-note-box'),
 
   markerControls: document.getElementById('marker-controls'),
   inpHeartSize: document.getElementById('inp-heart-size'),
   valHeartSize: document.getElementById('val-heart-size'),
   inpWindowMm: document.getElementById('inp-window-mm'),
+  btnSelectMax: document.getElementById('btn-select-max'),
   inpBldgMult: document.getElementById('inp-bldg-mult'),
   valBldgMult: document.getElementById('val-bldg-mult'),
   inpRoadMm: document.getElementById('inp-road-mm'),
@@ -104,6 +119,7 @@ const el = {
 
   inpNfcEnabled: document.getElementById('inp-nfc-enabled'),
   nfcControls: document.getElementById('nfc-controls'),
+  nfcUnderHeartLabel: document.getElementById('nfc-under-heart-label'),
   nfcPauseBadge: document.getElementById('nfc-pause-badge'),
   nfcIconRow: document.getElementById('nfc-icon-row'),
   inpNfcIcon: document.getElementById('inp-nfc-icon'),
@@ -280,14 +296,69 @@ function buildCaptureGeoJSON() {
 }
 
 // ---------------------------------------------------------------------------
-// Live Print Physics Card & Map Floating Badge
+// Live Print Physics Card & Map Floating Badge (exact match with backend!)
 // ---------------------------------------------------------------------------
+function computeFrameDims(windowMm, frameStyle, nfcFront, nfcDiamMm) {
+  const isMax = windowMm >= MAX_FRAME_THRESHOLD_MM;
+  let side = isMax ? 15.0 : 8.0;
+  let top = isMax ? 16.0 : 10.0;
+  let bottom = isMax ? 38.0 : 24.0;
+  if (frameStyle === 'symmetric_minimal') {
+    side = isMax ? 15.0 : 8.5;
+    top = isMax ? 20.0 : 14.0;
+    bottom = isMax ? 20.0 : 14.0;
+  }
+  if (nfcFront) {
+    bottom = Math.max(bottom, Math.round((nfcDiamMm + 6.0) * 10) / 10);
+  }
+  const outerW = Math.round((windowMm + side * 2.0) * 100) / 100;
+  const outerH = Math.round((windowMm + top + bottom) * 100) / 100;
+  const cyFrame = Math.round((top - bottom) * 0.5 * 100) / 100;
+  return { side, top, bottom, outerW, outerH, cyFrame };
+}
+
+function updateWindowOptionLabels() {
+  if (!el.inpWindowMm) return;
+  const frameStyle = getSelectedValue('frame_style', 'gallery_minimal');
+  const nfcFront = Boolean(
+    el.inpNfcEnabled && el.inpNfcEnabled.checked && getSelectedValue('nfc_placement', 'under_heart') === 'front'
+  );
+  const nfcDiam = Number(getSelectedValue('nfc_diameter', '25')) || 25;
+  const names = { 90: 'Компакт', 110: 'Стандарт', 130: 'Крупная' };
+  for (const opt of el.inpWindowMm.options) {
+    const w = Number(opt.value);
+    if (!Number.isFinite(w)) continue;
+    const d = computeFrameDims(w, frameStyle, nfcFront, nfcDiam);
+    if (w >= MAX_FRAME_THRESHOLD_MM) {
+      opt.textContent = `★ ${w} мм — МАКС • ХИТ (${Math.round(d.outerW)}×${Math.round(d.outerH)} мм • стол A1)`;
+    } else {
+      opt.textContent = `${w} мм — ${names[w] || `${w} мм`} (${Math.round(d.outerW)}×${Math.round(d.outerH)} мм)`;
+    }
+  }
+  if (el.btnSelectMax) {
+    const isMaxSelected = Number(el.inpWindowMm.value) >= MAX_FRAME_THRESHOLD_MM;
+    el.btnSelectMax.classList.toggle('active', isMaxSelected);
+    el.btnSelectMax.setAttribute('aria-pressed', isMaxSelected ? 'true' : 'false');
+  }
+}
+
 function updatePhysicsAndBadge(serverStats = null) {
   const windowMm = Number(el.inpWindowMm.value) || 110;
   const sizeM = state.captureSizeM;
   const bldgMult = Number(el.inpBldgMult.value) || 1.0;
   const minRoadMm = Number(el.inpRoadMm.value) || 0.85;
   const frameStyle = getSelectedValue('frame_style', 'gallery_minimal');
+  const nfcEnabled = Boolean(el.inpNfcEnabled && el.inpNfcEnabled.checked);
+  const nfcPlacement = getSelectedValue('nfc_placement', 'under_heart');
+  const nfcFront = nfcEnabled && nfcPlacement === 'front';
+  const nfcUnderHeart = nfcEnabled && nfcPlacement === 'under_heart';
+  const nfcDiam = Number(getSelectedValue('nfc_diameter', '25')) || 25;
+
+  const dims = computeFrameDims(windowMm, frameStyle, nfcFront, nfcDiam);
+  state.frameCy = dims.cyFrame;
+
+  const scaleMmPerM = windowMm / sizeM;
+  const maxReliefMm = nfcUnderHeart ? 5.2 : 6.2;
 
   const scaleRatio =
     serverStats && Number.isFinite(serverStats.scale_ratio)
@@ -297,30 +368,30 @@ function updatePhysicsAndBadge(serverStats = null) {
   const twoStoryMm =
     serverStats && Number.isFinite(serverStats.two_story_mm)
       ? serverStats.two_story_mm
-      : Number(clamp(((6.0 * windowMm) / sizeM) * bldgMult, 0.35, 8.0).toFixed(2));
+      : Number(clamp(1.8 + 6.0 * scaleMmPerM * 1.35 * bldgMult, 2.0, maxReliefMm).toFixed(2));
 
   const streetWidthMm =
     serverStats && Number.isFinite(serverStats.street_width_mm)
       ? serverStats.street_width_mm
-      : Number(Math.max(minRoadMm, (8.0 * windowMm) / sizeM).toFixed(2));
+      : Number(Math.min(1.5, Math.max(minRoadMm, 5.0 * scaleMmPerM)).toFixed(2));
 
   const outerW =
     serverStats && Number.isFinite(serverStats.frame_outer_width_mm)
       ? serverStats.frame_outer_width_mm
-      : frameStyle === 'symmetric_minimal'
-        ? windowMm + 17
-        : windowMm + 16;
+      : dims.outerW;
   const outerH =
     serverStats && Number.isFinite(serverStats.frame_outer_height_mm)
       ? serverStats.frame_outer_height_mm
-      : frameStyle === 'symmetric_minimal'
-        ? windowMm + 28
-        : windowMm + 34;
+      : dims.outerH;
+
+  state.frameOuterW = outerW;
+  state.frameOuterH = outerH;
+  updateSliceGuideScale();
 
   const fitsA1 =
     serverStats && typeof serverStats.fits_a1_bed === 'boolean'
       ? serverStats.fits_a1_bed
-      : outerW <= 256 && outerH <= 256;
+      : outerW <= 250 && outerH <= 250;
 
   if (el.physScale) el.physScale.textContent = `1:${formatSpacesInt(scaleRatio)}`;
   if (el.physTwoStory) el.physTwoStory.textContent = `${twoStoryMm.toFixed(2)} мм`;
@@ -338,6 +409,8 @@ function updatePhysicsAndBadge(serverStats = null) {
     const kmStr = (sizeM / 1000).toFixed(2);
     el.captureLiveBadge.textContent = `${kmStr} × ${kmStr} км · ${windowMm} × ${windowMm} мм · 1:${formatSpacesInt(scaleRatio)}`;
   }
+
+  updateWindowOptionLabels();
 }
 
 // ---------------------------------------------------------------------------
@@ -545,7 +618,8 @@ function positionFloatingBadge(corners) {
   el.captureLiveBadge.style.top = `${Math.round(badgeTop)}px`;
 }
 
-function refreshCaptureOverlay() {
+function refreshCaptureOverlay(options = {}) {
+  const skipPhysics = Boolean(options && options.skipPhysics);
   if (!state.heartPinnedManually) {
     state.heartLat = state.centerLat;
     state.heartLon = state.centerLon;
@@ -565,33 +639,55 @@ function refreshCaptureOverlay() {
     map.setLayoutProperty('capture-corners-sym', 'icon-rotate', state.rotationDeg);
   }
 
-  // Sync marker visibility, position, and style/color
+  // Sync marker visibility, position, and style/color (avoid rebuilding SVG 60x/sec on pan)
   const mStyle = getSelectedValue('marker_style', 'heart_modern');
   const markerVisible = mStyle !== 'none';
   markerDom.style.display = markerVisible ? 'grid' : 'none';
   if (el.markerControls) {
     el.markerControls.classList.toggle('hidden', !markerVisible);
   }
+  if (el.swatchRowMarker) {
+    el.swatchRowMarker.classList.toggle('hidden', !markerVisible);
+  }
+  if (el.rowExcludeMarker) {
+    el.rowExcludeMarker.classList.toggle('hidden', !markerVisible);
+  }
   if (markerVisible) {
     const hex = (SPOOL_COLORS[state.markerColor] || SPOOL_COLORS.red).hex;
-    markerDom.innerHTML = buildMarkerSvg(mStyle, hex);
+    const mKey = `${mStyle}:${hex}`;
+    if (state.lastMarkerKey !== mKey) {
+      markerDom.innerHTML = buildMarkerSvg(mStyle, hex);
+      state.lastMarkerKey = mKey;
+    }
     mapMarker.setLngLat([state.heartLon, state.heartLat]);
   }
 
   positionFloatingBadge(geo.corners);
-  updatePhysicsAndBadge();
+  if (!skipPhysics) {
+    updatePhysicsAndBadge();
+  }
 }
 
 map.on('style.load', () => {
   ensureCaptureLayers();
-  refreshCaptureOverlay();
+  refreshCaptureOverlay({ skipPhysics: true });
+});
+
+map.on('dragstart', () => {
+  state.isSyncingMapCenter = false;
+});
+
+map.on('moveend', () => {
+  state.isSyncingMapCenter = false;
 });
 
 map.on('move', () => {
-  const c = map.getCenter();
-  state.centerLat = c.lat;
-  state.centerLon = c.lng;
-  refreshCaptureOverlay();
+  if (!state.isSyncingMapCenter) {
+    const c = map.getCenter();
+    state.centerLat = c.lat;
+    state.centerLon = c.lng;
+  }
+  refreshCaptureOverlay({ skipPhysics: true });
   if (el.compassNeedle) {
     el.compassNeedle.style.transform = `rotate(${-map.getBearing()}deg)`;
   }
@@ -670,8 +766,8 @@ keyLight.position.set(110, 140, 230);
 keyLight.castShadow = true;
 keyLight.shadow.mapSize.set(2048, 2048);
 keyLight.shadow.camera.near = 20;
-keyLight.shadow.camera.far = 560;
-const shadowBounds = 150;
+keyLight.shadow.camera.far = 720;
+const shadowBounds = 210;
 keyLight.shadow.camera.left = -shadowBounds;
 keyLight.shadow.camera.right = shadowBounds;
 keyLight.shadow.camera.top = shadowBounds;
@@ -696,7 +792,7 @@ function updateThreeThemeLights() {
 
 // Gallery Wall Shadow Catcher
 const wallPlane = new THREE.Mesh(
-  new THREE.PlaneGeometry(540, 540),
+  new THREE.PlaneGeometry(820, 820),
   new THREE.ShadowMaterial({ opacity: 0.14 })
 );
 wallPlane.position.z = -0.35;
@@ -827,7 +923,7 @@ scene.add(a1BedGroup);
 
 // Translucent Green Slice Indicator Plane (visible only while slicing)
 const sliceGuideMesh = new THREE.Mesh(
-  new THREE.PlaneGeometry(176, 196),
+  new THREE.PlaneGeometry(1, 1),
   new THREE.MeshBasicMaterial({
     color: 0x00ae42,
     transparent: true,
@@ -837,12 +933,19 @@ const sliceGuideMesh = new THREE.Mesh(
   })
 );
 const sliceGuideBorder = new THREE.LineSegments(
-  new THREE.EdgesGeometry(new THREE.PlaneGeometry(176, 196)),
+  new THREE.EdgesGeometry(new THREE.PlaneGeometry(1, 1)),
   new THREE.LineBasicMaterial({ color: 0x00ae42, transparent: true, opacity: 0.8 })
 );
 sliceGuideMesh.add(sliceGuideBorder);
 sliceGuideMesh.visible = false;
 scene.add(sliceGuideMesh);
+
+function updateSliceGuideScale() {
+  const w = (state.frameOuterW || 126) + 32;
+  const h = (state.frameOuterH || 144) + 32;
+  sliceGuideMesh.scale.set(w, h, 1);
+}
+updateSliceGuideScale();
 
 // Snapshot Lightbox Gradient
 function createLightboxBgTexture() {
@@ -867,7 +970,7 @@ scene.add(modelRoot);
 const gltfLoader = new GLTFLoader();
 
 function getFrameYCenter() {
-  return getSelectedValue('frame_style', 'gallery_minimal') === 'gallery_minimal' ? -6 : 0;
+  return Number.isFinite(state.frameCy) ? state.frameCy : -7;
 }
 
 function getPortraitCamScale() {
@@ -877,19 +980,25 @@ function getPortraitCamScale() {
 function applyCameraPreset(viewKey) {
   const yCenter = getFrameYCenter();
   const s = getPortraitCamScale();
+  const maxDim = Math.max(state.frameOuterW || 126, state.frameOuterH || 144);
+  const fScale = clamp(maxDim / 144.0, 0.92, 1.85);
+  const k = s * fScale;
   if (viewKey === 'front') {
-    camera.position.set(0, yCenter, 340 * s);
+    camera.position.set(0, yCenter, 340 * k);
     controls.target.set(0, yCenter, 8);
     setActiveCameraBtn('front');
   } else if (viewKey === 'back') {
-    camera.position.set(85 * s, -24 * s, -300 * s);
+    camera.position.set(85 * k, -24 * k, -300 * k);
     controls.target.set(0, yCenter, 8);
     setActiveCameraBtn('back');
   } else if (viewKey === 'bed') {
-    camera.position.set(195 * s, -205 * s, 340 * s);
+    const bScale = maxDim > 180 ? 1.18 : 1.0;
+    const kb = s * bScale;
+    camera.position.set(195 * kb, -205 * kb, 340 * kb);
     controls.target.set(0, yCenter, 4);
+    setActiveCameraBtn('bed');
   } else {
-    camera.position.set(145 * s, -110 * s, 310 * s);
+    camera.position.set(145 * k, -110 * k, 310 * k);
     controls.target.set(0, yCenter, 8);
     setActiveCameraBtn('iso');
   }
@@ -903,7 +1012,7 @@ function resizeViewer() {
   camera.updateProjectionMatrix();
   renderer.setSize(w, h);
   if (!state.userOrbited) {
-    applyCameraPreset(state.showA1Bed ? 'bed' : state.activeCameraView);
+    applyCameraPreset(state.activeCameraView || 'iso');
   }
 }
 
@@ -911,7 +1020,7 @@ function resizeViewer() {
 const resizeObserver = new ResizeObserver(() => {
   resizeViewer();
   map.resize();
-  refreshCaptureOverlay();
+  refreshCaptureOverlay({ skipPhysics: true });
 });
 if (el.viewerContainer) resizeObserver.observe(el.viewerContainer);
 if (el.mapPane) resizeObserver.observe(el.mapPane);
@@ -919,6 +1028,9 @@ resizeViewer();
 
 function animate() {
   requestAnimationFrame(animate);
+  if (document.hidden || (isMobileViewport() && state.mobileTab !== 'viewer')) {
+    return;
+  }
   controls.update();
   wallPlane.visible = !state.showA1Bed && camera.position.z >= 0;
   a1BedGroup.position.y = getFrameYCenter();
@@ -974,8 +1086,35 @@ function resetLayerSlice() {
   applyLayerSlice();
 }
 
+function disposeObject3D(root) {
+  if (!root) return;
+  const texKeys = [
+    'map', 'normalMap', 'roughnessMap', 'metalnessMap',
+    'emissiveMap', 'aoMap', 'alphaMap', 'bumpMap', 'envMap',
+  ];
+  root.traverse((child) => {
+    if (child.geometry && typeof child.geometry.dispose === 'function') {
+      child.geometry.dispose();
+    }
+    if (child.material) {
+      const mats = Array.isArray(child.material) ? child.material : [child.material];
+      for (const mat of mats) {
+        if (!mat) continue;
+        for (const k of texKeys) {
+          if (mat[k] && typeof mat[k].dispose === 'function') {
+            mat[k].dispose();
+          }
+        }
+        if (typeof mat.dispose === 'function') {
+          mat.dispose();
+        }
+      }
+    }
+  });
+}
+
 function applyLayerSlice() {
-  const isSlicing = state.sliceZ < SLICE_MAX_MM - 0.05;
+  const isSlicing = state.sliceZ < SLICE_MAX_MM - 0.01;
   sliceClipPlane.constant = state.sliceZ;
 
   modelRoot.traverse((obj) => {
@@ -992,6 +1131,7 @@ function applyLayerSlice() {
     }
   });
 
+  updateSliceGuideScale();
   sliceGuideMesh.visible = isSlicing;
   sliceGuideMesh.position.set(0, getFrameYCenter(), state.sliceZ);
 
@@ -1001,11 +1141,19 @@ function applyLayerSlice() {
   }
 }
 
-function loadGlbPreview(url) {
+function loadGlbPreview(url, reqSeq, blobUrlToRevoke = null) {
   gltfLoader.load(
     url,
     (gltf) => {
+      if (blobUrlToRevoke) {
+        URL.revokeObjectURL(blobUrlToRevoke);
+      }
+      if (reqSeq !== previewSeq) {
+        disposeObject3D(gltf.scene);
+        return;
+      }
       scene.remove(modelRoot);
+      disposeObject3D(modelRoot);
       modelRoot = gltf.scene;
       modelRoot.traverse((child) => {
         if (child.isMesh) {
@@ -1036,6 +1184,9 @@ function loadGlbPreview(url) {
     },
     undefined,
     (err) => {
+      if (blobUrlToRevoke) {
+        URL.revokeObjectURL(blobUrlToRevoke);
+      }
       console.error('GLB load failed:', err);
     }
   );
@@ -1194,11 +1345,26 @@ function buildPayload() {
   };
 }
 
+async function extractErrorDetail(resp) {
+  const raw = await resp.text();
+  if (!raw) return `HTTP ${resp.status}`;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.detail === 'string') return parsed.detail;
+  } catch {
+    // plain text fallback
+  }
+  return raw;
+}
+
 function setGenerating(busy) {
   el.btnGenerate.disabled = busy;
   if (el.btnGenerateMobile) el.btnGenerateMobile.disabled = busy;
   el.genSpinner.classList.toggle('hidden', !busy);
   el.viewerOverlay.classList.toggle('hidden', !busy);
+  if (busy) {
+    setExportButtonsDisabled(true);
+  }
 }
 
 function setExportButtonsDisabled(disabled) {
@@ -1226,25 +1392,53 @@ function setMobileTab(tab) {
   }
   requestAnimationFrame(() => {
     map.resize();
-    refreshCaptureOverlay();
+    refreshCaptureOverlay({ skipPhysics: true });
     resizeViewer();
   });
 }
 
+function renderPartsLegend(parts) {
+  if (!el.partsLegend) return;
+  el.partsLegend.textContent = '';
+  for (const p of parts || []) {
+    const item = document.createElement('span');
+    item.className = 'legend-item';
+    const dot = document.createElement('span');
+    dot.className = 'legend-dot';
+    dot.style.background = p.color_hex || '#18181b';
+    const label = document.createElement('span');
+    label.textContent = `Слот ${p.extruder_slot}: ${p.display_name} (${p.weight_g} г)`;
+    item.appendChild(dot);
+    item.appendChild(label);
+    el.partsLegend.appendChild(item);
+  }
+}
+
 async function generatePreview() {
+  if (previewAbortCtrl) {
+    previewAbortCtrl.abort();
+  }
+  previewAbortCtrl = new AbortController();
+  const seq = ++previewSeq;
+  const payload = buildPayload();
+  const payloadKey = JSON.stringify(payload);
+
   setGenerating(true);
   try {
     const resp = await fetch('/api/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildPayload()),
+      body: payloadKey,
+      signal: previewAbortCtrl.signal,
     });
     if (!resp.ok) {
-      const errText = await resp.text();
-      throw new Error(errText || `HTTP ${resp.status}`);
+      throw new Error(await extractErrorDetail(resp));
     }
     const data = await resp.json();
+    if (seq !== previewSeq) return;
+
     state.lastJobId = data.job_id;
+    state.lastPreviewPayloadKey = payloadKey;
     const st = data.stats || {};
 
     state.nfcSlicePreviewZ = Number.isFinite(st.nfc_slice_preview_z_mm) ? st.nfc_slice_preview_z_mm : null;
@@ -1280,15 +1474,7 @@ async function generatePreview() {
     }
 
     updatePhysicsAndBadge(st);
-
-    el.partsLegend.innerHTML = (st.parts || [])
-      .map(
-        (p) => `<span class="legend-item">
-          <span class="legend-dot" style="background:${p.color_hex}"></span>
-          <span>Слот ${p.extruder_slot}: ${p.display_name} (${p.weight_g} г)</span>
-        </span>`
-      )
-      .join('');
+    renderPartsLegend(st.parts);
 
     if (st.warnings && st.warnings.length > 0) {
       el.warningsBox.textContent = st.warnings.join(' • ');
@@ -1304,44 +1490,60 @@ async function generatePreview() {
     }
 
     if (data.glb_base64) {
-      if (state.lastGlbBlobUrl) {
-        URL.revokeObjectURL(state.lastGlbBlobUrl);
-      }
       const bin = atob(data.glb_base64);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i += 1) {
         bytes[i] = bin.charCodeAt(i);
       }
       const blob = new Blob([bytes], { type: 'model/gltf-binary' });
-      state.lastGlbBlobUrl = URL.createObjectURL(blob);
-      loadGlbPreview(state.lastGlbBlobUrl);
+      const blobUrl = URL.createObjectURL(blob);
+      state.lastGlbBlobUrl = blobUrl;
+      loadGlbPreview(blobUrl, seq, blobUrl);
     } else if (data.glb_url) {
-      loadGlbPreview(`${data.glb_url}?t=${Date.now()}`);
+      loadGlbPreview(`${data.glb_url}?t=${Date.now()}`, seq);
     }
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (seq !== previewSeq) return;
     console.error('Preview error:', err);
     if (el.warningsBox) {
       el.warningsBox.textContent = `Ошибка генерации 3D: ${err.message}`;
       el.warningsBox.classList.remove('hidden');
     }
+    setExportButtonsDisabled(!state.lastJobId);
   } finally {
-    setGenerating(false);
+    if (seq === previewSeq) {
+      setGenerating(false);
+    }
   }
 }
 
 async function runSearch(options = {}) {
   const autoSelectFirst = Boolean(options && options.autoSelectFirst === true);
+  if (deferredSearchTimer) {
+    clearTimeout(deferredSearchTimer);
+    deferredSearchTimer = null;
+  }
   const q = el.searchInput.value.trim();
   if (q.length < 2) {
     if (autoSelectFirst) generatePreview();
     return false;
   }
 
+  if (searchAbortCtrl) {
+    searchAbortCtrl.abort();
+  }
+  searchAbortCtrl = new AbortController();
+  const seq = ++searchSeq;
+
   el.btnSearch.disabled = true;
   try {
-    const resp = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const resp = await fetch(`/api/search?q=${encodeURIComponent(q)}`, {
+      signal: searchAbortCtrl.signal,
+    });
+    if (!resp.ok) throw new Error(await extractErrorDetail(resp));
     const payload = await resp.json();
+    if (seq !== searchSeq) return false;
     const results = Array.isArray(payload) ? payload : payload.results || [];
 
     el.searchResults.innerHTML = '';
@@ -1359,6 +1561,7 @@ async function runSearch(options = {}) {
       const lat = Number(item.lat);
       const lon = Number(item.lon);
       if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+      state.isSyncingMapCenter = true;
       state.heartPinnedManually = false;
       state.centerLat = lat;
       state.centerLon = lon;
@@ -1386,11 +1589,14 @@ async function runSearch(options = {}) {
     el.searchResults.classList.remove('hidden');
     return true;
   } catch (err) {
+    if (err && err.name === 'AbortError') return false;
     console.error('Search error:', err);
     if (autoSelectFirst) generatePreview();
     return false;
   } finally {
-    el.btnSearch.disabled = false;
+    if (seq === searchSeq) {
+      el.btnSearch.disabled = false;
+    }
   }
 }
 
@@ -1399,14 +1605,27 @@ async function downloadExportPost(url, btn, fallbackName) {
   btn.disabled = true;
   btn.textContent = 'Подготовка…';
   try {
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildPayload()),
-    });
+    const payload = buildPayload();
+    const payloadKey = JSON.stringify(payload);
+    let resp = null;
+
+    if (state.lastJobId && state.lastPreviewPayloadKey === payloadKey) {
+      const cachedResp = await fetch(`${url}/${encodeURIComponent(state.lastJobId)}`);
+      if (cachedResp.ok) {
+        resp = cachedResp;
+      }
+    }
+
+    if (!resp) {
+      resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payloadKey,
+      });
+    }
+
     if (!resp.ok) {
-      const errText = await resp.text();
-      throw new Error(errText || `HTTP ${resp.status}`);
+      throw new Error(await extractErrorDetail(resp));
     }
     const cd = resp.headers.get('content-disposition') || '';
     const match = cd.match(/filename="?([^";]+)"?/i);
@@ -1421,7 +1640,11 @@ async function downloadExportPost(url, btn, fallbackName) {
     document.body.removeChild(link);
     setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
   } catch (err) {
-    alert(`Ошибка скачивания: ${err.message}`);
+    console.error('Export error:', err);
+    if (el.warningsBox) {
+      el.warningsBox.textContent = `Ошибка скачивания: ${err.message}`;
+      el.warningsBox.classList.remove('hidden');
+    }
   } finally {
     btn.textContent = prevText;
     btn.disabled = false;
@@ -1461,12 +1684,14 @@ if (el.btnCompassNorth) {
 }
 
 // Bottom Floating Frame Dock Controls
-function setRotation(deg) {
+function setRotation(deg, syncNumInput = true) {
   const clamped = clamp(Math.round(Number(deg) || 0), -180, 180);
   state.rotationDeg = clamped;
   el.inpRotation.value = String(clamped);
-  el.inpRotationNum.value = String(clamped);
-  refreshCaptureOverlay();
+  if (syncNumInput) {
+    el.inpRotationNum.value = String(clamped);
+  }
+  refreshCaptureOverlay({ skipPhysics: true });
 }
 
 el.inpCapture.addEventListener('input', () => {
@@ -1476,20 +1701,28 @@ el.inpCapture.addEventListener('input', () => {
 });
 
 el.inpRotation.addEventListener('input', () => {
-  setRotation(el.inpRotation.value);
+  setRotation(el.inpRotation.value, true);
 });
 
 el.inpRotationNum.addEventListener('input', () => {
-  setRotation(el.inpRotationNum.value);
+  const raw = el.inpRotationNum.value.trim();
+  if (raw === '' || raw === '-') return;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return;
+  setRotation(parsed, false);
+});
+
+el.inpRotationNum.addEventListener('change', () => {
+  setRotation(el.inpRotationNum.value, true);
 });
 
 el.btnRotReset.addEventListener('click', () => {
-  setRotation(0);
+  setRotation(0, true);
 });
 
 el.btnHeartCenter.addEventListener('click', () => {
   state.heartPinnedManually = false;
-  refreshCaptureOverlay();
+  refreshCaptureOverlay({ skipPhysics: true });
 });
 
 // Marker & Frame Controls
@@ -1499,8 +1732,22 @@ el.inpHeartSize.addEventListener('input', () => {
 
 el.inpWindowMm.addEventListener('change', () => {
   updatePhysicsAndBadge();
+  state.userOrbited = false;
+  applyCameraPreset(state.showA1Bed ? 'bed' : (state.activeCameraView || 'iso'));
   generatePreview();
 });
+
+if (el.btnSelectMax) {
+  el.btnSelectMax.addEventListener('click', () => {
+    if (el.inpWindowMm) {
+      el.inpWindowMm.value = '190';
+    }
+    updatePhysicsAndBadge();
+    state.userOrbited = false;
+    applyCameraPreset(state.showA1Bed ? 'bed' : (state.activeCameraView || 'iso'));
+    generatePreview();
+  });
+}
 
 el.inpBldgMult.addEventListener('input', () => {
   el.valBldgMult.textContent = `${Number(el.inpBldgMult.value).toFixed(1)}×`;
@@ -1511,6 +1758,12 @@ el.inpRoadMm.addEventListener('input', () => {
   el.valRoadMm.textContent = `${Number(el.inpRoadMm.value).toFixed(2)} мм`;
   updatePhysicsAndBadge();
 });
+
+if (el.inpMinorPaths) {
+  el.inpMinorPaths.addEventListener('change', () => {
+    generatePreview();
+  });
+}
 
 // Typography & Coordinates Quick-Fill
 el.inpTopText.addEventListener('input', () => {
@@ -1549,28 +1802,32 @@ el.inpSubtitleFont.addEventListener('change', () => {
   generatePreview();
 });
 
-// Segmented Controls
+// Segmented Controls (single delegated change listener: zero double-fires + full keyboard nav)
 function wireSegmentedGroup(containerId, onSelect) {
   const grp = document.getElementById(containerId);
   if (!grp) return;
-  grp.querySelectorAll('.seg-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      grp.querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      const radio = btn.querySelector('input[type="radio"]');
-      if (radio) radio.checked = true;
-      if (onSelect) onSelect(radio ? radio.value : null);
+  grp.addEventListener('change', (e) => {
+    const radio = e.target;
+    if (!radio || radio.type !== 'radio') return;
+    grp.querySelectorAll('.seg-btn').forEach((btn) => {
+      const inp = btn.querySelector('input[type="radio"]');
+      btn.classList.toggle('active', Boolean(inp && inp.checked));
     });
+    if (onSelect) onSelect(radio.value);
   });
 }
 
 wireSegmentedGroup('frame-style-group', () => {
   updatePhysicsAndBadge();
+  if (!state.userOrbited) {
+    applyCameraPreset(state.showA1Bed ? 'bed' : (state.activeCameraView || 'iso'));
+  }
   generatePreview();
 });
 
 wireSegmentedGroup('marker-style-group', () => {
-  refreshCaptureOverlay();
+  refreshCaptureOverlay({ skipPhysics: true });
+  syncNfcUI();
   updateLocalAmsPreview();
   generatePreview();
 });
@@ -1643,10 +1900,24 @@ if (el.swatchesMarker) {
   });
 }
 
+function getDefaultNfcSliceZ() {
+  const mode = getSelectedValue('map_mode', 'classic_bw');
+  if (mode === 'parks_blue_water') return 5.15;
+  if (mode === 'classic_bw') return 6.15;
+  return 5.75;
+}
+
 function syncNfcUI() {
   if (!el.nfcControls || !el.inpNfcEnabled) return;
   el.nfcControls.classList.toggle('hidden', !el.inpNfcEnabled.checked);
   const placement = getSelectedValue('nfc_placement', 'under_heart');
+  const mStyle = getSelectedValue('marker_style', 'heart_modern');
+  const hasMarker = mStyle !== 'none';
+  if (el.nfcUnderHeartLabel) {
+    el.nfcUnderHeartLabel.textContent = hasMarker
+      ? (mStyle === 'pin_minimal' ? 'Под пином' : 'Под сердцем')
+      : 'Центр карты';
+  }
   if (el.nfcPauseBadge) {
     el.nfcPauseBadge.classList.toggle('hidden', placement !== 'under_heart');
   }
@@ -1655,8 +1926,15 @@ function syncNfcUI() {
   }
   if (el.nfcHint) {
     if (placement === 'under_heart') {
-      el.nfcHint.textContent =
-        'Полость между слоями карты прямо под сердечком — рамка не меняется, сканируется спереди.';
+      if (hasMarker) {
+        el.nfcHint.textContent =
+          mStyle === 'pin_minimal'
+            ? 'Полость между слоями карты прямо под меткой — рамка не меняется, сканируется спереди.'
+            : 'Полость между слоями карты прямо под сердечком — рамка не меняется, сканируется спереди.';
+      } else {
+        el.nfcHint.textContent =
+          'Метка отключена: полость между слоями разместится в центре карты — сканируется спереди.';
+      }
     } else if (placement === 'front') {
       el.nfcHint.textContent =
         'Карман спереди под плашкой с текстом (0.8 мм) — без паузы печати, считывание спереди.';
@@ -1665,6 +1943,7 @@ function syncNfcUI() {
         'Скрытый карман изнутри задней крышки (0.6 мм) — без паузы печати, считывание сзади.';
     }
   }
+  updatePhysicsAndBadge();
 }
 
 el.inpBackplate.addEventListener('change', () => {
@@ -1727,6 +2006,7 @@ wireSegmentedGroup('nfc-placement-group', (val) => {
 });
 
 wireSegmentedGroup('nfc-diameter-group', () => {
+  updatePhysicsAndBadge();
   generatePreview();
 });
 
@@ -1748,7 +2028,7 @@ if (el.btnNfcInspect) {
       applyExplodedState();
       state.userOrbited = false;
       applyCameraPreset('iso');
-      const targetZ = state.nfcSlicePreviewZ || 7.15;
+      const targetZ = state.nfcSlicePreviewZ || getDefaultNfcSliceZ();
       state.sliceZ = targetZ;
       if (el.inpLayerSlice) el.inpLayerSlice.value = String(targetZ);
       applyLayerSlice();
@@ -1771,6 +2051,10 @@ el.inpExcludeMarker.addEventListener('change', () => {
 // Showcase Location Chips
 document.querySelectorAll('.city-chip').forEach((btn) => {
   btn.addEventListener('click', () => {
+    if (deferredSearchTimer) {
+      clearTimeout(deferredSearchTimer);
+      deferredSearchTimer = null;
+    }
     const lat = Number(btn.dataset.lat);
     const lon = Number(btn.dataset.lon);
     el.inpTopText.value = btn.dataset.top || el.inpTopText.value;
@@ -1778,6 +2062,7 @@ document.querySelectorAll('.city-chip').forEach((btn) => {
     if (btn.dataset.mode) {
       setRadioValue('map-mode-group', 'map_mode', btn.dataset.mode);
     }
+    state.isSyncingMapCenter = true;
     state.heartPinnedManually = false;
     state.centerLat = lat;
     state.centerLon = lon;
@@ -1791,6 +2076,12 @@ document.querySelectorAll('.city-chip').forEach((btn) => {
 
 // Search Bar
 el.btnSearch.addEventListener('click', () => runSearch());
+el.searchInput.addEventListener('input', () => {
+  if (deferredSearchTimer) {
+    clearTimeout(deferredSearchTimer);
+    deferredSearchTimer = null;
+  }
+});
 el.searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') runSearch();
 });
@@ -1871,6 +2162,9 @@ el.btnCamBack.addEventListener('click', () => {
 el.btnCamExplode.addEventListener('click', () => {
   state.exploded = !state.exploded;
   el.btnCamExplode.classList.toggle('active', state.exploded);
+  if (state.exploded && state.sliceZ < SLICE_MAX_MM - 0.01) {
+    resetLayerSlice();
+  }
   applyExplodedState();
 });
 
@@ -1881,6 +2175,9 @@ el.btnBedToggle.addEventListener('click', () => {
   if (state.showA1Bed) {
     state.userOrbited = false;
     applyCameraPreset('bed');
+  } else if (state.activeCameraView === 'bed') {
+    state.userOrbited = false;
+    applyCameraPreset('iso');
   }
 });
 
@@ -1919,6 +2216,11 @@ el.btnSnapshot.addEventListener('click', () => {
 // Vertical Layer Slicer
 el.inpLayerSlice.addEventListener('input', () => {
   state.sliceZ = Number(el.inpLayerSlice.value);
+  if (state.sliceZ < SLICE_MAX_MM - 0.01 && state.exploded) {
+    state.exploded = false;
+    if (el.btnCamExplode) el.btnCamExplode.classList.remove('active');
+    applyExplodedState();
+  }
   applyLayerSlice();
 });
 
@@ -1943,10 +2245,10 @@ function applyUrlParams() {
   }
 
   const topText = params.get('top_text');
-  if (topText && topText.trim()) el.inpTopText.value = topText.trim();
+  if (topText && topText.trim()) el.inpTopText.value = topText.trim().slice(0, 55);
 
   const bottomText = params.get('bottom_text');
-  if (bottomText && bottomText.trim()) el.inpBottomText.value = bottomText.trim();
+  if (bottomText && bottomText.trim()) el.inpBottomText.value = bottomText.trim().slice(0, 55);
 
   const rawFont = (params.get('font') || '').trim().toLowerCase();
   if (rawFont) {
@@ -1964,12 +2266,7 @@ function applyUrlParams() {
     if (fontMap[rawFont]) state.fontKey = fontMap[rawFont];
   }
 
-  const rawMode = (params.get('map_mode') || '').trim().toLowerCase();
-  const validModes = ['classic_bw', 'blue_rivers', 'emerald_rivers', 'emerald_parks', 'parks_blue_water'];
-  if (validModes.includes(rawMode)) {
-    setRadioValue('map-mode-group', 'map_mode', rawMode);
-  }
-
+  // Apply palette BEFORE explicit map_mode so an explicit map_mode param always wins
   const rawPalette = (params.get('palette') || '').trim().toLowerCase().replace(/ё/g, 'е');
   if (rawPalette) {
     if (rawPalette.includes('голуб') && rawPalette.includes('парк')) {
@@ -1991,6 +2288,12 @@ function applyUrlParams() {
     }
   }
 
+  const rawMode = (params.get('map_mode') || '').trim().toLowerCase();
+  const validModes = ['classic_bw', 'blue_rivers', 'emerald_rivers', 'emerald_parks', 'parks_blue_water'];
+  if (validModes.includes(rawMode)) {
+    setRadioValue('map-mode-group', 'map_mode', rawMode);
+  }
+
   const rawMarker = (params.get('marker') || '').trim().toLowerCase().replace(/ё/g, 'е');
   if (rawMarker) {
     if (rawMarker.includes('сердц') || rawMarker.includes('heart')) {
@@ -2008,6 +2311,15 @@ function applyUrlParams() {
     if (rawSize.includes('компакт') || rawSize.includes('compact') || rawSize === '90') winMm = '90';
     else if (rawSize.includes('стандарт') || rawSize.includes('standard') || rawSize === '110') winMm = '110';
     else if (rawSize.includes('крупн') || rawSize.includes('large') || rawSize === '130') winMm = '130';
+    else if (
+      rawSize.includes('макс') ||
+      rawSize.includes('max') ||
+      rawSize === 'xl' ||
+      rawSize === '190' ||
+      rawSize === '245'
+    ) {
+      winMm = '190';
+    }
     if (winMm) el.inpWindowMm.value = winMm;
   }
 
@@ -2042,7 +2354,7 @@ function applyUrlParams() {
   const rawAddress = (params.get('address') || '').trim();
   if (rawAddress) {
     el.searchInput.value = rawAddress;
-    const coordMatch = rawAddress.match(/(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)/);
+    const coordMatch = rawAddress.match(/^\s*(-?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)\s*$/);
     if (coordMatch) {
       const lat = Number(coordMatch[1]);
       const lon = Number(coordMatch[2]);
@@ -2056,7 +2368,10 @@ function applyUrlParams() {
       }
     } else if (rawAddress.length >= 2) {
       deferredPreview = true;
-      setTimeout(() => runSearch({ autoSelectFirst: true }), 220);
+      deferredSearchTimer = setTimeout(() => {
+        deferredSearchTimer = null;
+        runSearch({ autoSelectFirst: true });
+      }, 220);
     }
   }
 
@@ -2070,6 +2385,9 @@ const deferredBySearch = applyUrlParams();
 syncNfcUI();
 syncSwatchUI();
 updatePhysicsAndBadge();
+if (!state.userOrbited) {
+  applyCameraPreset(state.showA1Bed ? 'bed' : (state.activeCameraView || 'iso'));
+}
 
 if (!deferredBySearch) {
   setTimeout(generatePreview, 350);

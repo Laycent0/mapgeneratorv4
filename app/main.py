@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ class CachedJob:
 
 
 _JOB_CACHE: "OrderedDict[str, CachedJob]" = OrderedDict()
+_JOB_CACHE_LOCK = threading.Lock()
 _MAX_CACHED_JOBS = 8
 
 app = FastAPI(title="MapFrame 3D Studio v4", version="4.0.0")
@@ -45,11 +47,17 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 def _store_job(job: CachedJob) -> str:
     job_id = uuid.uuid4().hex[:12]
-    _JOB_CACHE[job_id] = job
-    _JOB_CACHE.move_to_end(job_id)
-    while len(_JOB_CACHE) > _MAX_CACHED_JOBS:
-        _JOB_CACHE.popitem(last=False)
+    with _JOB_CACHE_LOCK:
+        _JOB_CACHE[job_id] = job
+        _JOB_CACHE.move_to_end(job_id)
+        while len(_JOB_CACHE) > _MAX_CACHED_JOBS:
+            _JOB_CACHE.popitem(last=False)
     return job_id
+
+
+def _get_job(job_id: str) -> Optional[CachedJob]:
+    with _JOB_CACHE_LOCK:
+        return _JOB_CACHE.get(job_id)
 
 
 def _semantic_filename(req: GenerateRequest, suffix: str) -> str:
@@ -100,8 +108,11 @@ async def search_location(
     q: str = Query(..., min_length=2, max_length=160)
 ) -> List[Dict[str, Any]]:
     """Search city, address, or landmark via Nominatim."""
+    cleaned_q = q.strip()
+    if len(cleaned_q) < 2:
+        raise HTTPException(status_code=422, detail="Введите минимум 2 символа для поиска.")
     params = {
-        "q": q.strip(),
+        "q": cleaned_q,
         "format": "jsonv2",
         "limit": 6,
         "accept-language": "ru,en",
@@ -180,7 +191,7 @@ def generate_preview(req: GenerateRequest) -> PreviewResponse:
 
 @app.get("/api/preview/{job_id}.glb")
 def get_preview_glb(job_id: str) -> Response:
-    job = _JOB_CACHE.get(job_id)
+    job = _get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Превью устарело, нажмите 'Создать 3D'.")
     return Response(content=job.glb_bytes, media_type="model/gltf-binary")
@@ -188,13 +199,16 @@ def get_preview_glb(job_id: str) -> Response:
 
 @app.get("/api/export/3mf/{job_id}")
 def export_3mf_by_id(job_id: str) -> Response:
-    job = _JOB_CACHE.get(job_id)
+    job = _get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Задача не найдена, обновите 3D-превью.")
-    if job.threemf_bytes is None:
-        job.threemf_bytes = build_3mf_bytes(
-            job.bundle, exclude_marker=job.req.exclude_marker_from_3mf
-        )
+    try:
+        if job.threemf_bytes is None:
+            job.threemf_bytes = build_3mf_bytes(
+                job.bundle, exclude_marker=job.req.exclude_marker_from_3mf
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Ошибка сборки .3MF: {exc}")
     fname = _semantic_filename(job.req, ".3mf")
     return Response(
         content=job.threemf_bytes,
@@ -205,11 +219,14 @@ def export_3mf_by_id(job_id: str) -> Response:
 
 @app.get("/api/export/stl-zip/{job_id}")
 def export_stl_zip_by_id(job_id: str) -> Response:
-    job = _JOB_CACHE.get(job_id)
+    job = _get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Задача не найдена, обновите 3D-превью.")
-    if job.stl_zip_bytes is None:
-        job.stl_zip_bytes = build_stl_zip_bytes(job.bundle, job.req)
+    try:
+        if job.stl_zip_bytes is None:
+            job.stl_zip_bytes = build_stl_zip_bytes(job.bundle, job.req)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Ошибка сборки .ZIP: {exc}")
     fname = _semantic_filename(job.req, "_PACK.zip")
     return Response(
         content=job.stl_zip_bytes,
@@ -220,9 +237,14 @@ def export_stl_zip_by_id(job_id: str) -> Response:
 
 @app.post("/api/export/3mf")
 def export_3mf_direct(req: GenerateRequest) -> Response:
-    map_2d = process_map_region(req)
-    bundle = build_all_meshes(req, map_2d)
-    data = build_3mf_bytes(bundle, exclude_marker=req.exclude_marker_from_3mf)
+    try:
+        map_2d = process_map_region(req)
+        bundle = build_all_meshes(req, map_2d)
+        data = build_3mf_bytes(bundle, exclude_marker=req.exclude_marker_from_3mf)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка загрузки карты: {exc}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Ошибка генерации .3MF: {exc}")
     fname = _semantic_filename(req, ".3mf")
     return Response(
         content=data,
@@ -233,9 +255,14 @@ def export_3mf_direct(req: GenerateRequest) -> Response:
 
 @app.post("/api/export/stl-zip")
 def export_stl_zip_direct(req: GenerateRequest) -> Response:
-    map_2d = process_map_region(req)
-    bundle = build_all_meshes(req, map_2d)
-    data = build_stl_zip_bytes(bundle, req)
+    try:
+        map_2d = process_map_region(req)
+        bundle = build_all_meshes(req, map_2d)
+        data = build_stl_zip_bytes(bundle, req)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка загрузки карты: {exc}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Ошибка генерации .ZIP: {exc}")
     fname = _semantic_filename(req, "_PACK.zip")
     return Response(
         content=data,

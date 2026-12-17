@@ -57,23 +57,26 @@ class NfcPlacement(str, Enum):
     BACK = "back"
 
 
+MAX_FRAME_THRESHOLD_MM = 160.0
+
+
 class GenerateRequest(BaseModel):
     center_lat: float = Field(59.9398, ge=-85.0, le=85.0)
     center_lon: float = Field(30.3146, ge=-180.0, le=180.0)
-    capture_size_m: float = Field(650.0, ge=250.0, le=2000.0)
+    capture_size_m: float = Field(650.0, ge=250.0, le=2500.0)
     rotation_deg: float = Field(0.0, ge=-180.0, le=180.0)
 
     frame_style: FrameStyle = FrameStyle.GALLERY_MINIMAL
     marker_style: MarkerStyle = MarkerStyle.HEART_MODERN
-    map_window_mm: float = Field(110.0, ge=90.0, le=140.0)
+    map_window_mm: float = Field(110.0, ge=90.0, le=200.0)
     building_height_mult: float = Field(1.0, ge=0.5, le=2.0)
     min_road_mm: float = Field(0.85, ge=0.6, le=2.0)
     include_minor_paths: bool = True
 
     show_heart: bool = True
-    heart_lat: Optional[float] = None
-    heart_lon: Optional[float] = None
-    heart_size_mm: float = Field(14.0, ge=8.0, le=24.0)
+    heart_lat: Optional[float] = Field(None, ge=-85.0, le=85.0)
+    heart_lon: Optional[float] = Field(None, ge=-180.0, le=180.0)
+    heart_size_mm: float = Field(14.0, ge=10.0, le=32.0)
 
     top_text: str = Field("САНКТ-ПЕТЕРБУРГ", max_length=60)
     bottom_text: str = Field("59°56'23\" N • 30°18'52\" E", max_length=60)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
 
@@ -12,10 +14,11 @@ from shapely.ops import transform as shapely_transform
 from shapely.ops import unary_union
 from shapely.validation import make_valid
 
-from .models import GenerateRequest, MapMode
+from .models import MAX_FRAME_THRESHOLD_MM, GenerateRequest, MapMode, NfcPlacement
 from .mvt_decoder import (
     build_tile_shapely_geoms,
     decode_mvt,
+    evict_tile_cache,
     fetch_tile_bytes,
     lonlat_to_tile,
     tile_xy_to_lonlat,
@@ -236,8 +239,16 @@ def process_map_region(req: GenerateRequest) -> ProcessedMap2D:
     visible_box = box(-half_w, -half_w, half_w, half_w)
     visible_area = req.map_window_mm ** 2
 
-    # Keep total tile height <= 9.6 mm inside 18.0 mm frame depth in 4-layer combo mode
-    max_relief_mm = 6.8 if req.map_mode == MapMode.PARKS_BLUE_WATER else 7.2
+    # Keep building relief + marker roof clearance (0.80 mm) + marker height (4.00 mm)
+    # strictly inside the 18.0 mm shadowbox frame in every mode:
+    # - Standard / Front / Back NFC: pocket_stop_z=7.0 -> max_bldg=6.2 -> max_ped=7.0 -> max_heart=18.0 mm
+    # - Under-Heart NFC:             pocket_stop_z=8.0 -> max_bldg=5.2 -> max_ped=6.0 -> max_heart=18.0 mm
+    nfc_under_heart = bool(req.nfc_enabled and req.nfc_placement == NfcPlacement.UNDER_HEART)
+    max_relief_mm = 5.2 if nfc_under_heart else 6.2
+    is_max = req.map_window_mm >= MAX_FRAME_THRESHOLD_MM
+    effective_capture_m = (
+        req.capture_size_m * (110.0 / req.map_window_mm) if is_max else req.capture_size_m
+    )
 
     water_polys: List[Any] = []
     landcover_green_polys: List[Any] = []
@@ -257,167 +268,188 @@ def process_map_region(req: GenerateRequest) -> ProcessedMap2D:
             f"Большая область захвата ({tile_count} тайлов), загрузка может занять пару секунд."
         )
 
-    for tx in range(x_min, x_max + 1):
-        for ty in range(y_min, y_max + 1):
-            raw_bytes = fetch_tile_bytes(MVT_ZOOM, tx, ty)
-            if not raw_bytes:
-                continue
+    tile_coords = [
+        (tx, ty) for tx in range(x_min, x_max + 1) for ty in range(y_min, y_max + 1)
+    ]
+    if len(tile_coords) > 1:
+        with ThreadPoolExecutor(max_workers=min(6, len(tile_coords))) as pool:
+            fetched_tiles = list(
+                pool.map(lambda xy: (xy[0], xy[1], fetch_tile_bytes(MVT_ZOOM, xy[0], xy[1])), tile_coords)
+            )
+    else:
+        fetched_tiles = [
+            (tx, ty, fetch_tile_bytes(MVT_ZOOM, tx, ty)) for tx, ty in tile_coords
+        ]
+
+    for tx, ty, raw_bytes in fetched_tiles:
+        if not raw_bytes:
+            continue
+        try:
             layers = decode_mvt(raw_bytes, target_layers=TARGET_LAYERS)
+        except (IndexError, struct.error, ValueError):
+            evict_tile_cache(MVT_ZOOM, tx, ty)
+            raw_retry = fetch_tile_bytes(MVT_ZOOM, tx, ty)
+            if not raw_retry:
+                continue
+            try:
+                layers = decode_mvt(raw_retry, target_layers=TARGET_LAYERS)
+            except (IndexError, struct.error, ValueError):
+                continue
 
-            def make_project_fn(tile_x: int, tile_y: int, extent: int):
-                def _proj_coords(xs, ys, zs=None):
-                    out_x = []
-                    out_y = []
-                    for vx, vy in zip(xs, ys):
-                        lon, lat = tile_xy_to_lonlat(vx, vy, MVT_ZOOM, tile_x, tile_y, extent)
-                        mx, my = proj.lonlat_to_mm(lon, lat)
-                        out_x.append(mx)
-                        out_y.append(my)
-                    return (out_x, out_y)
+        def make_project_fn(tile_x: int, tile_y: int, extent: int):
+            def _proj_coords(xs, ys, zs=None):
+                out_x = []
+                out_y = []
+                for vx, vy in zip(xs, ys):
+                    lon, lat = tile_xy_to_lonlat(vx, vy, MVT_ZOOM, tile_x, tile_y, extent)
+                    mx, my = proj.lonlat_to_mm(lon, lat)
+                    out_x.append(mx)
+                    out_y.append(my)
+                return (out_x, out_y)
 
-                return _proj_coords
+            return _proj_coords
 
-            # 1. Water polygons
-            if "water" in layers:
-                extent = layers["water"]["extent"]
-                pfn = make_project_fn(tx, ty, extent)
-                for feat in build_tile_shapely_geoms(layers["water"], clip_to_tile_rect=True):
-                    props = feat["properties"]
-                    if props.get("class") == "swimming_pool":
-                        continue
-                    g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
-                    if not g.is_empty:
-                        water_polys.extend(_extract_polygonal(g))
+        # 1. Water polygons
+        if "water" in layers:
+            extent = layers["water"]["extent"]
+            pfn = make_project_fn(tx, ty, extent)
+            for feat in build_tile_shapely_geoms(layers["water"], clip_to_tile_rect=True):
+                props = feat["properties"]
+                if props.get("class") == "swimming_pool":
+                    continue
+                g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
+                if not g.is_empty:
+                    water_polys.extend(_extract_polygonal(g))
 
-            # 2. Waterways (rivers, canals)
-            if "waterway" in layers:
-                extent = layers["waterway"]["extent"]
-                pfn = make_project_fn(tx, ty, extent)
-                for feat in build_tile_shapely_geoms(layers["waterway"], clip_to_tile_rect=False):
-                    props = feat["properties"]
-                    wclass = str(props.get("class", "")).lower()
-                    if wclass in {"river", "canal"}:
-                        half_river_mm = max(0.7, 5.5 * proj.scale_mm_per_m)
-                    elif wclass == "stream" and req.capture_size_m <= 750.0:
-                        half_river_mm = max(0.45, 2.0 * proj.scale_mm_per_m)
-                    else:
-                        continue
-                    g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
-                    if not g.is_empty:
-                        buf = g.buffer(half_river_mm, cap_style="round", join_style="round")
-                        water_polys.extend(_extract_polygonal(buf))
+        # 2. Waterways (rivers, canals)
+        if "waterway" in layers:
+            extent = layers["waterway"]["extent"]
+            pfn = make_project_fn(tx, ty, extent)
+            for feat in build_tile_shapely_geoms(layers["waterway"], clip_to_tile_rect=False):
+                props = feat["properties"]
+                wclass = str(props.get("class", "")).lower()
+                if wclass in {"river", "canal"}:
+                    half_river_mm = max(0.7, 5.5 * proj.scale_mm_per_m)
+                elif wclass == "stream" and effective_capture_m <= 750.0:
+                    half_river_mm = max(0.45, 2.0 * proj.scale_mm_per_m)
+                else:
+                    continue
+                g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
+                if not g.is_empty:
+                    buf = g.buffer(half_river_mm, cap_style="round", join_style="round")
+                    water_polys.extend(_extract_polygonal(buf))
 
-            # 3. Landcover (grass, wood, forest, gardens, etc.)
-            if "landcover" in layers:
-                extent = layers["landcover"]["extent"]
-                pfn = make_project_fn(tx, ty, extent)
-                for feat in build_tile_shapely_geoms(layers["landcover"], clip_to_tile_rect=True):
-                    props = feat["properties"]
-                    lcls = str(props.get("class", "")).lower()
-                    lsub = str(props.get("subclass", "")).lower()
-                    if lcls in _LANDCOVER_GREEN_CLASSES or lsub in _LANDCOVER_GREEN_SUBCLASSES:
-                        g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
-                        if not g.is_empty:
-                            polys_g = _extract_polygonal(g)
-                            landcover_green_polys.extend(polys_g)
-                            if lcls in {"wood", "forest"} or lsub == "wood":
-                                woods_polys.extend(polys_g)
-
-            # 4. Landuse (parks, gardens, recreation grounds, forests, meadows)
-            if "landuse" in layers:
-                extent = layers["landuse"]["extent"]
-                pfn = make_project_fn(tx, ty, extent)
-                for feat in build_tile_shapely_geoms(layers["landuse"], clip_to_tile_rect=True):
-                    props = feat["properties"]
-                    lcls = str(props.get("class", "")).lower()
-                    if lcls in _LANDUSE_GREEN_CLASSES:
-                        g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
-                        if not g.is_empty:
-                            polys_g = _extract_polygonal(g)
-                            landuse_green_polys.extend(polys_g)
-                            if lcls == "forest":
-                                woods_polys.extend(polys_g)
-
-            # 5. Park layer
-            if "park" in layers:
-                extent = layers["park"]["extent"]
-                pfn = make_project_fn(tx, ty, extent)
-                for feat in build_tile_shapely_geoms(layers["park"], clip_to_tile_rect=True):
-                    props = feat["properties"]
-                    pcls = str(props.get("class", "")).lower()
+        # 3. Landcover (grass, wood, forest, gardens, etc.)
+        if "landcover" in layers:
+            extent = layers["landcover"]["extent"]
+            pfn = make_project_fn(tx, ty, extent)
+            for feat in build_tile_shapely_geoms(layers["landcover"], clip_to_tile_rect=True):
+                props = feat["properties"]
+                lcls = str(props.get("class", "")).lower()
+                lsub = str(props.get("subclass", "")).lower()
+                if lcls in _LANDCOVER_GREEN_CLASSES or lsub in _LANDCOVER_GREEN_SUBCLASSES:
                     g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
                     if not g.is_empty:
                         polys_g = _extract_polygonal(g)
-                        if pcls in _PARK_DIRECT_CLASSES:
-                            park_direct_polys.extend(polys_g)
-                        else:
-                            park_fallback_polys.extend(polys_g)
+                        landcover_green_polys.extend(polys_g)
+                        if lcls in {"wood", "forest"} or lsub == "wood":
+                            woods_polys.extend(polys_g)
 
-            # 6. Roads & bridges
-            if "transportation" in layers:
-                extent = layers["transportation"]["extent"]
-                pfn = make_project_fn(tx, ty, extent)
-                for feat in build_tile_shapely_geoms(
-                    layers["transportation"], clip_to_tile_rect=False
-                ):
-                    props = feat["properties"]
-                    brunnel = str(props.get("brunnel", "")).lower()
-                    if brunnel == "tunnel":
-                        continue
-                    rclass = str(props.get("class", ""))
-                    width_mm = _road_width_mm(
-                        rclass,
-                        proj.scale_mm_per_m,
-                        req.min_road_mm,
-                        req.capture_size_m,
-                        req.include_minor_paths,
-                        req.map_mode,
-                    )
-                    if width_mm is None:
-                        continue
+        # 4. Landuse (parks, gardens, recreation grounds, forests, meadows)
+        if "landuse" in layers:
+            extent = layers["landuse"]["extent"]
+            pfn = make_project_fn(tx, ty, extent)
+            for feat in build_tile_shapely_geoms(layers["landuse"], clip_to_tile_rect=True):
+                props = feat["properties"]
+                lcls = str(props.get("class", "")).lower()
+                if lcls in _LANDUSE_GREEN_CLASSES:
                     g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
-                    if g.is_empty:
-                        continue
-                    roads_count += 1
-                    buf = g.buffer(width_mm * 0.5, cap_style="round", join_style="round")
-                    if brunnel == "bridge":
-                        bridge_polys.extend(_extract_polygonal(buf))
+                    if not g.is_empty:
+                        polys_g = _extract_polygonal(g)
+                        landuse_green_polys.extend(polys_g)
+                        if lcls == "forest":
+                            woods_polys.extend(polys_g)
+
+        # 5. Park layer
+        if "park" in layers:
+            extent = layers["park"]["extent"]
+            pfn = make_project_fn(tx, ty, extent)
+            for feat in build_tile_shapely_geoms(layers["park"], clip_to_tile_rect=True):
+                props = feat["properties"]
+                pcls = str(props.get("class", "")).lower()
+                g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
+                if not g.is_empty:
+                    polys_g = _extract_polygonal(g)
+                    if pcls in _PARK_DIRECT_CLASSES:
+                        park_direct_polys.extend(polys_g)
                     else:
-                        road_polys.extend(_extract_polygonal(buf))
+                        park_fallback_polys.extend(polys_g)
 
-            # 7. Buildings
-            if "building" in layers:
-                extent = layers["building"]["extent"]
-                pfn = make_project_fn(tx, ty, extent)
-                for feat in build_tile_shapely_geoms(layers["building"], clip_to_tile_rect=True):
-                    props = feat["properties"]
-                    if props.get("hide_3d"):
-                        continue
-                    g = shapely_transform(pfn, feat["geom"]).intersection(visible_box)
-                    if g.is_empty:
-                        continue
-                    rh = props.get("render_height")
-                    if rh is None:
-                        rh = props.get("height")
-                    try:
-                        height_m = float(rh) if rh is not None else 9.0
-                    except (TypeError, ValueError):
-                        height_m = 9.0
-                    height_m = max(3.0, min(160.0, height_m))
+        # 6. Roads & bridges
+        if "transportation" in layers:
+            extent = layers["transportation"]["extent"]
+            pfn = make_project_fn(tx, ty, extent)
+            for feat in build_tile_shapely_geoms(
+                layers["transportation"], clip_to_tile_rect=False
+            ):
+                props = feat["properties"]
+                brunnel = str(props.get("brunnel", "")).lower()
+                if brunnel == "tunnel":
+                    continue
+                rclass = str(props.get("class", ""))
+                width_mm = _road_width_mm(
+                    rclass,
+                    proj.scale_mm_per_m,
+                    req.min_road_mm,
+                    effective_capture_m,
+                    req.include_minor_paths,
+                    req.map_mode,
+                )
+                if width_mm is None:
+                    continue
+                g = shapely_transform(pfn, feat["geom"]).intersection(pre_clip)
+                if g.is_empty:
+                    continue
+                roads_count += 1
+                buf = g.buffer(width_mm * 0.5, cap_style="round", join_style="round")
+                if brunnel == "bridge":
+                    bridge_polys.extend(_extract_polygonal(buf))
+                else:
+                    road_polys.extend(_extract_polygonal(buf))
 
-                    c = g.centroid
-                    jitter = _deterministic_jitter(c.x, c.y)
-                    relief_mm = (
-                        1.8
-                        + (height_m * proj.scale_mm_per_m * 1.35 * req.building_height_mult)
-                        + (jitter * 0.65 * req.building_height_mult)
-                    )
-                    relief_mm = max(2.0, min(max_relief_mm, relief_mm))
-                    relief_mm = _quantize_step(relief_mm, 0.20)
+        # 7. Buildings
+        if "building" in layers:
+            extent = layers["building"]["extent"]
+            pfn = make_project_fn(tx, ty, extent)
+            for feat in build_tile_shapely_geoms(layers["building"], clip_to_tile_rect=True):
+                props = feat["properties"]
+                if props.get("hide_3d"):
+                    continue
+                g = shapely_transform(pfn, feat["geom"]).intersection(visible_box)
+                if g.is_empty:
+                    continue
+                rh = props.get("render_height")
+                if rh is None:
+                    rh = props.get("height")
+                try:
+                    height_m = float(rh) if rh is not None else 9.0
+                except (TypeError, ValueError):
+                    height_m = 9.0
+                height_m = max(3.0, min(160.0, height_m))
 
-                    for poly in _extract_polygonal(g):
-                        if poly.area >= 0.85:
-                            buildings_raw.append((poly, relief_mm))
+                c = g.centroid
+                jitter = _deterministic_jitter(c.x, c.y)
+                relief_mm = (
+                    1.8
+                    + (height_m * proj.scale_mm_per_m * 1.35 * req.building_height_mult)
+                    + (jitter * 0.65 * req.building_height_mult)
+                )
+                relief_mm = max(2.0, min(max_relief_mm, relief_mm))
+                relief_mm = _quantize_step(relief_mm, 0.20)
+
+                for poly in _extract_polygonal(g):
+                    if poly.area >= 0.85:
+                        buildings_raw.append((poly, relief_mm))
 
     # Clean and clip water strictly to visible_box
     water_geom = None
@@ -483,12 +515,13 @@ def process_map_region(req: GenerateRequest) -> ProcessedMap2D:
         bridges_geom = _clean_polygonal(b_merged, min_area=0.35)
 
     # Clean buildings for 0.4mm nozzle printability
+    bldg_simplify_tol = 0.08 if is_max else 0.05
     cleaned_buildings: List[Tuple[Any, float]] = []
     for poly, h_mm in buildings_raw:
         p = poly
         if water_geom is not None and p.intersects(water_geom):
             p = p.difference(water_geom)
-        p = p.simplify(0.05, preserve_topology=True)
+        p = p.simplify(bldg_simplify_tol, preserve_topology=True)
         for sub in _extract_polygonal(p):
             if sub.area < 0.9:
                 continue
@@ -548,6 +581,10 @@ def process_map_region(req: GenerateRequest) -> ProcessedMap2D:
                 "Метка находилась близко к краю рамки и была сдвинута чуть ближе к центру."
             )
         heart_xy_mm = (round(hx, 3), round(hy, 3))
+    elif nfc_under_heart:
+        warnings.append(
+            "Метка отключена — карман под NFC-метку размещён ровно в центре карты."
+        )
 
     # Print physics metrics (Mini-Skyline inspired!)
     scale_ratio = int(round((req.capture_size_m * 1000.0) / req.map_window_mm))

@@ -10,7 +10,7 @@ from xml.sax.saxutils import escape
 import trimesh
 
 from .mesh_builder import BuildBundle, BuiltPart
-from .models import GenerateRequest, MapMode, NfcPlacement
+from .models import MAX_FRAME_THRESHOLD_MM, GenerateRequest, MapMode, NfcPlacement
 
 _MAP_MODE_LABELS = {
     MapMode.CLASSIC_BW: "Классика Ч/Б",
@@ -29,6 +29,10 @@ def _hex_to_rgba_list(hex_str: str) -> List[int]:
 def _hex_to_3mf_color(hex_str: str) -> str:
     h = hex_str.lstrip("#").upper()
     return f"#{h}FF"
+
+
+def _xml_attr(val: str) -> str:
+    return escape(val, entities={'"': "&quot;"})
 
 
 def build_preview_glb_bytes(bundle: BuildBundle) -> bytes:
@@ -107,11 +111,15 @@ def _compute_plate_transforms(
         if include_assemblies == {"frame"}:
             return {"frame": (128.0, round(128.0 - cy_frame, 2), 0.0)}
         if include_assemblies == {"frame", "backplate"}:
-            if w_frame <= 132.0 and bp_w <= 122.0:
-                frame_y = max(82.0, round(h_frame * 0.5 + 3.0, 2))
+            # Require >= 4 mm bed gap + >= 3 mm outer margins on 256x256 mm Bambu A1 bed
+            if w_frame + bp_w <= 246.0 and h_frame <= 248.0 and bp_w <= 248.0:
+                gap = max(4.0, (256.0 - w_frame - bp_w) / 3.0)
+                frame_x = round(gap + w_frame * 0.5, 2)
+                bp_x = round(frame_x + w_frame * 0.5 + gap + bp_w * 0.5, 2)
+                frame_y = round(128.0 - cy_frame, 2)
                 return {
-                    "frame": (67.0, round(frame_y - cy_frame, 2), 0.0),
-                    "backplate": (194.0, 194.0, 0.0),
+                    "frame": (frame_x, frame_y, 0.0),
+                    "backplate": (bp_x, 128.0, 0.0),
                 }
             bp_x = round(128.0 + w_frame * 0.5 + bp_w * 0.5 + 12.0, 2)
             return {
@@ -134,7 +142,8 @@ def _compute_plate_transforms(
         map_pos = (map_x, 128.0, 0.0)
         backplate_pos = (bp_x, 128.0, 0.0)
         heart_pos = (map_x, round(128.0 + w_map * 0.5 + 22.0, 2), 0.0)
-        plate_cy = round(128.0 - w_map * 0.5 - (bundle.nfc_diameter_mm + 2.2) * 0.5 - 12.0, 2)
+        plate_h = bundle.nfc_plate_h_mm or (bundle.nfc_diameter_mm + 2.2)
+        plate_cy = round(128.0 - w_map * 0.5 - plate_h * 0.5 - 12.0, 2)
         nfc_plate_pos = (map_x, round(plate_cy - bundle.nfc_front_yc_mm, 2), 0.0)
 
     return {
@@ -152,7 +161,7 @@ def _mesh_to_3mf_xml_lines(
     verts = mesh.vertices
     faces = mesh.faces
     lines: List[str] = [
-        f'    <object id="{obj_id}" name="{escape(name)}" type="model" pid="1" pindex="{mat_idx}">',
+        f'    <object id="{obj_id}" name="{_xml_attr(name)}" type="model" pid="1" pindex="{mat_idx}">',
         "      <mesh>",
         "        <vertices>",
     ]
@@ -214,7 +223,7 @@ def build_3mf_bytes(
     ]
     for m_name, m_hex in materials:
         model_lines.append(
-            f'      <base name="{escape(m_name)}" displaycolor="{_hex_to_3mf_color(m_hex)}"/>'
+            f'      <base name="{_xml_attr(m_name)}" displaycolor="{_hex_to_3mf_color(m_hex)}"/>'
         )
     model_lines.append("    </basematerials>")
 
@@ -271,7 +280,7 @@ def build_3mf_bytes(
         config_lines.append(f'    <metadata key="extruder" value="{primary_slot}"/>')
         for child_id, part in items:
             config_lines.append(f'    <part id="{child_id}" subtype="normal_part">')
-            config_lines.append(f'      <metadata key="name" value="{escape(part.name)}"/>')
+            config_lines.append(f'      <metadata key="name" value="{_xml_attr(part.name)}"/>')
             config_lines.append(f'      <metadata key="extruder" value="{part.extruder_slot}"/>')
             config_lines.append("    </part>")
         config_lines.append("  </object>")
@@ -329,8 +338,24 @@ def build_stl_zip_bytes(bundle: BuildBundle, req: GenerateRequest) -> bytes:
             zf.writestr(f"{part.name}.stl", stl_bytes)
 
         # 2. Ready-to-print separate Bambu Studio plate .3mf files
-        plate1_parts = [p for p in bundle.parts if p.assembly in ("frame", "backplate")]
-        if plate1_parts:
+        frame_parts = [p for p in bundle.parts if p.assembly == "frame"]
+        backplate_parts = [p for p in bundle.parts if p.assembly == "backplate"]
+        plate1_parts = frame_parts + backplate_parts
+        split_plate1 = bool(
+            frame_parts
+            and backplate_parts
+            and (bundle.frame_outer_width_mm + bundle.backplate_mm > 246.0)
+        )
+        if split_plate1:
+            zf.writestr(
+                "01a_Рамка.3mf",
+                build_3mf_bytes(bundle, include_assemblies={"frame"}),
+            )
+            zf.writestr(
+                "01b_Крышка.3mf",
+                build_3mf_bytes(bundle, include_assemblies={"backplate"}),
+            )
+        elif plate1_parts:
             p1_bytes = build_3mf_bytes(bundle, include_assemblies={"frame", "backplate"})
             zf.writestr("01_Рамка_и_Крышка.3mf", p1_bytes)
 
@@ -368,7 +393,12 @@ def build_stl_zip_bytes(bundle: BuildBundle, req: GenerateRequest) -> bytes:
             "--- ГОТОВЫЕ ПЛАСТИНЫ .3MF (ОТКРЫВАЙТЕ ПО ОЧЕРЕДИ В BAMBU STUDIO) ---",
         ]
 
-        if plate1_parts:
+        if split_plate1:
+            guide_lines.append("Пластина 1a — 01a_Рамка.3mf (разделено для свободной посадки на стол 256×256 мм):")
+            guide_lines.extend(_format_plate_slots(frame_parts))
+            guide_lines.append("Пластина 1b — 01b_Крышка.3mf:")
+            guide_lines.extend(_format_plate_slots(backplate_parts))
+        elif plate1_parts:
             guide_lines.append("Пластина 1 — 01_Рамка_и_Крышка.3mf:")
             guide_lines.extend(_format_plate_slots(plate1_parts))
         if plate2_parts:
@@ -382,7 +412,9 @@ def build_stl_zip_bytes(bundle: BuildBundle, req: GenerateRequest) -> bytes:
                 "Пластина 3 — Метка исключена из .3MF (отдельный файл Heart_Pin.stl приложен в архиве)."
             )
         if plate4_parts:
-            guide_lines.append("Пластина 4 — 04_Плашка_NFC.3mf (~7 мин печати, 1 смена цвета):")
+            p4_colors = len({p.filament_color for p in plate4_parts})
+            p4_swap_label = "1 смена цвета" if p4_colors > 1 else "без смен цвета"
+            guide_lines.append(f"Пластина 4 — 04_Плашка_NFC.3mf (~7 мин печати, {p4_swap_label}):")
             guide_lines.extend(_format_plate_slots(plate4_parts))
 
         guide_lines.extend(
@@ -405,35 +437,63 @@ def build_stl_zip_bytes(bundle: BuildBundle, req: GenerateRequest) -> bytes:
                 f"   - {ps.name}: Слот {ps.extruder_slot} ({ps.filament_name}) ~{ps.weight_g} г"
             )
 
-        guide_lines.extend(
-            [
-                "",
-                "--- СБОРКА ПОСЛЕ ПЕЧАТИ ---",
-                "1. Вложите плитку карты с ЗАДНЕЙ стороны рамки до упора (снизу карты уже снята",
-                "   фаска 0.4 мм от слоновьей ноги, зазор 0.42 мм на сторону).",
-                "2. При желании капните немного клея B-7000 или термоклея в 4 угловых кармана.",
-                "3. Закройте заднюю сторону крышкой Frame_Backplate заподлицо (внутренние упоры",
-                "   бережно прижмут карту внутри, а зазор 0.25 мм на сторону даст аккуратную посадку).",
-                "4. Плотно насадите метку-пин на штырёк с рёбрами-фиксаторами (при необходимости — капля гель-клея).",
-                "5. Повесьте рамку за встроенный задний паз под гвоздик.",
-            ]
-        )
+        if req.map_window_mm >= MAX_FRAME_THRESHOLD_MM:
+            guide_lines.extend(
+                [
+                    "",
+                    "--- РЕКОМЕНДАЦИИ ДЛЯ ФОРМАТА «РАМКА МАКС» (ВЕСЬ СТОЛ BAMBU A1) ---",
+                    f"1. Формат МАКС ({bundle.frame_outer_width_mm} × {bundle.frame_outer_height_mm} мм) занимает почти весь стол 256×256 мм —",
+                    "   печатайте детали отдельными пластинами .3mf из этого архива (.ZIP): 01a_Рамка.3mf, 01b_Крышка.3mf, 02_Карта.3mf.",
+                    "2. Перед печатью обезжирьте PEI-стол и отключите боковой обдув на первых 3 слоях,",
+                    f"   чтобы избежать подъёма углов рамки и плитки {bundle.map_tile_mm:.0f}×{bundle.map_tile_mm:.0f} мм.",
+                    "3. Усиленный задний паз шириной 28 мм рассчитан на гвоздик или саморез Ø 3–4 мм (шляпка до 8 мм).",
+                ]
+            )
+
+        has_marker_part = bool(plate3_parts)
+        assembly_lines = [
+            "",
+            "--- СБОРКА ПОСЛЕ ПЕЧАТИ ---",
+            "1. Вложите плитку карты с ЗАДНЕЙ стороны рамки до упора (снизу карты уже снята",
+            "   фаска 0.4 мм от слоновьей ноги, зазор 0.42 мм на сторону).",
+            "2. При желании капните немного клея B-7000 или термоклея в 4 угловых кармана.",
+        ]
+        step_n = 3
+        if req.include_backplate:
+            assembly_lines.extend(
+                [
+                    f"{step_n}. Закройте заднюю сторону крышкой Frame_Backplate заподлицо (внутренние упоры",
+                    "   бережно прижмут карту внутри, а зазор 0.25 мм на сторону даст аккуратную посадку).",
+                ]
+            )
+            step_n += 1
+        if has_marker_part:
+            assembly_lines.append(
+                f"{step_n}. Плотно насадите метку-пин на штырёк с рёбрами-фиксаторами (при необходимости — капля гель-клея)."
+            )
+            step_n += 1
+        assembly_lines.append(f"{step_n}. Повесьте рамку за встроенный задний паз под гвоздик.")
+        guide_lines.extend(assembly_lines)
+
         if req.nfc_enabled:
             slot_d = req.nfc_diameter_mm + 0.8
             if req.nfc_placement == NfcPlacement.UNDER_HEART:
+                loc_heading = "ПРЯМО ПОД СЕРДЕЧКОМ" if has_marker_part else "В ЦЕНТРЕ КАРТЫ"
+                loc_pocket_desc = "под сердечком" if has_marker_part else "в центре карты"
+                loc_scan_target = "прямо к сердечку" if has_marker_part else "к центру карты"
                 guide_lines.extend(
                     [
                         "",
-                        "--- ВСТРОЕННЫЙ КАРМАН ПОД NFC-МЕТКУ МЕЖДУ СЛОЯМИ КАРТЫ (ПРЯМО ПОД СЕРДЕЧКОМ) ---",
+                        f"--- ВСТРОЕННЫЙ КАРМАН ПОД NFC-МЕТКУ МЕЖДУ СЛОЯМИ КАРТЫ ({loc_heading}) ---",
                         f"Параметры кармана: метка Ø {req.nfc_diameter_mm:.0f} мм, диаметр посадочного гнезда {slot_d:.1f} мм,",
                         "глубина полости 1.0 мм (5 слоёв: Z = 0.60..1.60 мм), дно 0.6 мм (3 слоя), верхнее перекрытие 0.6 мм (3 слоя).",
                         "Заранее запишите на NFC-метку нужную ссылку, плейлист, фото или сообщение (например, через NFC Tools).",
                         "Пошаговая инструкция по вклейке метки в Bambu Studio:",
                         "1. Откройте пластину 02_Карта.3mf (высота слоя 0.20 мм, поддержки выключены).",
-                        "2. В режиме «Предпросмотр» (Preview) наведите правый ползунок слоёв на Слой 9 (Z = 1.60 мм) — это первый слой перекрытия круглого кармана под сердечком.",
+                        f"2. В режиме «Предпросмотр» (Preview) наведите правый ползунок слоёв на Слой 9 (Z = 1.60 мм) — это первый слой перекрытия круглого кармана {loc_pocket_desc}.",
                         "3. Нажмите ПКМ на значок + на ползунке → «Добавить паузу» (Add Pause).",
                         f"4. Запустите печать. Когда Bambu A1 остановится перед 9-м слоем, аккуратно вклейте записанную NFC-метку (Ø {req.nfc_diameter_mm:.0f} мм) внутрь открытого круглого кармана (глубина 1.0 мм — сопло метку не заденет!) и нажмите Продолжить (Resume).",
-                        "5. Принтер запечатает метку внутри карты прямо под сердечком! Для сканирования поднесите телефон (верхний край iPhone или спинку Android) прямо к сердечку с лицевой стороны.",
+                        f"5. Принтер запечатает метку внутри карты {loc_pocket_desc}! Для сканирования поднесите телефон (верхний край iPhone или спинку Android) {loc_scan_target} с лицевой стороны.",
                     ]
                 )
             elif req.nfc_placement == NfcPlacement.FRONT:

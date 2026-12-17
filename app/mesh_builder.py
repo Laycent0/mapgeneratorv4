@@ -18,6 +18,7 @@ from shapely.validation import make_valid
 
 from .geo_processor import ProcessedMap2D
 from .models import (
+    MAX_FRAME_THRESHOLD_MM,
     FilamentColor,
     FrameStyle,
     GenerateRequest,
@@ -50,11 +51,16 @@ NFC_FRONT_RABBET_Z0_MM = round(FRAME_DEPTH_MM - NFC_FRONT_PLATE_THICK_MM, 2)  # 
 NFC_FRONT_POCKET_Z0_MM = round(NFC_FRONT_RABBET_Z0_MM - NFC_FRONT_POCKET_DEPTH_MM, 2)  # 16.00 mm
 NFC_FRONT_PLATE_CLEARANCE_MM = 0.22  # per side -> 0.44 mm total drop-in gap
 
-NFC_UNDER_HEART_POCKET_STOP_Z_MM = 9.0  # shifts map +2.0 mm closer to front face while keeping buildings (<=16.2 mm) & heart (<=18.0 mm) safely inside 18.0 mm frame
+NFC_UNDER_HEART_POCKET_STOP_Z_MM = 8.0  # shifts map +1.0 mm closer to front face while keeping buildings (<=13.2 mm), pedestal (<=14.0 mm) & heart (<=18.0 mm) safely inside 18.0 mm frame
 NFC_UNDER_HEART_FLOOR_Z_MM = 0.60  # 3 solid bottom layers (0.0..0.60, with 0.40/0.20 chamfer on layers 1-2)
 NFC_UNDER_HEART_CAVITY_TOP_Z_MM = 1.60  # 1.00 mm = 5 layers tall hollow cavity -> PAUSE BEFORE LAYER 9 (Z = 1.60 mm)
 NFC_UNDER_HEART_CEILING_TOP_Z_MM = 2.20  # 0.60 mm = 3 solid layers sealing the tag cleanly
 NFC_UNDER_HEART_PAUSE_LAYER = 9
+
+MARKER_PEDESTAL_RADIUS_MM = 2.70  # Ø 5.4 mm solid seating shoulder under marker
+MARKER_PEDESTAL_MIN_H_MM = 3.20  # minimum stand-off over flat streets/squares/parks
+MARKER_ROOF_CLEARANCE_MM = 0.80  # 4 layers (0.80 mm) clean air gap above tallest building under marker
+MARKER_FOOTPRINT_XY_CLEARANCE_MM = 0.80  # XY tolerance around full marker silhouette for obstacle check
 
 FILAMENT_META: Dict[FilamentColor, Tuple[str, str]] = {
     FilamentColor.BLACK: ("Чёрный PLA", "#18181b"),
@@ -82,12 +88,13 @@ def _frame_dims(
     nfc_diameter_mm: float = 25.0,
 ) -> Tuple[float, float, float, float, float, float]:
     """Return (side_bezel, top_bezel, bottom_bezel, w_out, h_out, cy_frame)."""
+    is_max = map_window_mm >= MAX_FRAME_THRESHOLD_MM
     if frame_style == FrameStyle.SYMMETRIC_MINIMAL:
-        # 110 + 17 = 127.0 x 110 + 28 = 138.0 x 18.0 mm
-        side, top, bottom = 8.5, 14.0, 14.0
+        # Standard 110: 127.0 x 138.0 x 18.0 mm; MAX 190: 220.0 x 230.0 x 18.0 mm
+        side, top, bottom = (15.0, 20.0, 20.0) if is_max else (8.5, 14.0, 14.0)
     else:
-        # GALLERY_MINIMAL: 110 + 16 = 126.0 x 110 + 34 = 144.0 x 18.0 mm
-        side, top, bottom = 8.0, 10.0, 24.0
+        # GALLERY_MINIMAL: Standard 110: 126.0 x 144.0 x 18.0 mm; MAX 190: 220.0 x 244.0 x 18.0 mm
+        side, top, bottom = (15.0, 16.0, 38.0) if is_max else (8.0, 10.0, 24.0)
     if nfc_front:
         bottom = max(bottom, round(nfc_diameter_mm + 6.0, 1))
     w_out = map_window_mm + side * 2.0
@@ -105,6 +112,8 @@ def _nfc_front_podium_metrics(
     y_c = -(map_window_mm * 0.5) - (bottom_bezel * 0.5)
     w_rabbet = map_window_mm
     h_rabbet = round(nfc_diameter_mm + 2.20, 2)
+    if map_window_mm >= MAX_FRAME_THRESHOLD_MM:
+        h_rabbet = max(h_rabbet, round(bottom_bezel - 5.60, 2))
     r_pocket = (nfc_diameter_mm + NFC_XY_CLEARANCE_MM) * 0.5
     return y_c, w_rabbet, h_rabbet, r_pocket
 
@@ -150,6 +159,7 @@ class BuildBundle:
     nfc_diameter_mm: float = 25.0
     nfc_icon_mark: bool = True
     nfc_front_yc_mm: float = 0.0
+    nfc_plate_h_mm: float = 0.0
     nfc_cx_mm: float = 0.0
     nfc_cy_mm: float = 0.0
     nfc_ghost_z_mm: float = 0.0
@@ -350,9 +360,19 @@ def _build_frame_body(
     front_opening = _rounded_rect(w_win, w_win, 0.3, cx=0.0, cy=0.0)
 
     # Rear horizontal nail slot in top bezel safely above backplate rabbet (+half_rb)
-    y_slot_c = half_rb + 3.15
-    slot_entry = box(-8.0, y_slot_c - 1.1, 8.0, y_slot_c + 1.1)
-    slot_wide = box(-8.0, y_slot_c - 1.5, 8.0, y_slot_c + 1.7)
+    is_max = w_win >= MAX_FRAME_THRESHOLD_MM
+    if is_max:
+        y_slot_c = half_rb + 5.0
+        slot_half_x = 14.0
+        slot_entry = box(-slot_half_x, y_slot_c - 1.3, slot_half_x, y_slot_c + 1.3)
+        slot_wide = box(-slot_half_x, y_slot_c - 1.7, slot_half_x, y_slot_c + 1.9)
+        slot_wide_half_y0 = 1.8
+    else:
+        y_slot_c = half_rb + 3.15
+        slot_half_x = 8.0
+        slot_entry = box(-slot_half_x, y_slot_c - 1.1, slot_half_x, y_slot_c + 1.1)
+        slot_wide = box(-slot_half_x, y_slot_c - 1.5, slot_half_x, y_slot_c + 1.7)
+        slot_wide_half_y0 = 1.6
 
     # 4 corner glue micro-wells inside rear pocket for B-7000 / hot glue points
     glue_wells = unary_union(
@@ -392,9 +412,9 @@ def _build_frame_body(
     z_kh = 2.8
     slot_wide_mid = y_slot_c + 0.1
     for step_idx in range(5):
-        half_y = 1.6 - (step_idx + 1) * 0.32
+        half_y = slot_wide_half_y0 - (step_idx + 1) * 0.32
         if half_y > 0.25:
-            slot_step = box(-8.0, slot_wide_mid - half_y, 8.0, slot_wide_mid + half_y)
+            slot_step = box(-slot_half_x, slot_wide_mid - half_y, slot_half_x, slot_wide_mid + half_y)
             cut = unary_union([pocket, slot_step])
         else:
             cut = pocket
@@ -545,16 +565,28 @@ def _build_frame_backplate(
         if m5 is not None:
             slabs.append(m5)
 
-    # Slab 6 (Z = 1.40 .. pad_top): 4 internal corner tile spacer pads
+    # Slab 6 (Z = 1.40 .. pad_top): internal tile spacer pads (4 corners; +4 mid-edge for MAX)
     pad_top = round(pocket_stop_z - flange_thickness_mm - 0.2, 2)
     if pad_top > 1.4 + 1e-4:
         offset = map_window_mm * 0.42
+        is_max = map_window_mm >= MAX_FRAME_THRESHOLD_MM
+        pad_r = 3.5 if is_max else 3.0
+        pad_centers = [
+            (sx * offset, sy * offset)
+            for sx in (-1.0, 1.0)
+            for sy in (-1.0, 1.0)
+        ]
+        if is_max:
+            pad_centers.extend(
+                [
+                    (0.0, offset),
+                    (0.0, -offset),
+                    (offset, 0.0),
+                    (-offset, 0.0),
+                ]
+            )
         pads = unary_union(
-            [
-                Point(sx * offset, sy * offset).buffer(3.0, quad_segs=20)
-                for sx in (-1.0, 1.0)
-                for sy in (-1.0, 1.0)
-            ]
+            [Point(px, py).buffer(pad_r, quad_segs=20) for px, py in pad_centers]
         )
         m_pads = extrude_shapely(pads, 1.4, pad_top)
         if m_pads is not None:
@@ -575,122 +607,148 @@ def _build_frame_text(
         nfc_front=nfc_front,
         nfc_diameter_mm=req.nfc_diameter_mm,
     )
-    max_w = w_out - 14.0
+    is_max = map_window_mm >= MAX_FRAME_THRESHOLD_MM
+    half_w = map_window_mm * 0.5
+    max_w = (w_out - 24.0) if is_max else (w_out - 14.0)
     sub_font = resolve_subtitle_font(req.font_key, req.subtitle_font_key)
     text_polys: List[Any] = []
     plate_polys: List[Any] = []
 
     if not nfc_front:
         if req.frame_style == FrameStyle.GALLERY_MINIMAL:
+            top_target, top_max = (9.6, 12.4) if is_max else (6.4, 8.4)
+            bot_target, bot_max = (6.4, 8.6) if is_max else (4.5, 6.2)
             top_poly = render_text_polygons(
                 req.top_text,
                 req.font_key,
                 max_width_mm=max_w,
-                target_height_mm=6.4,
+                target_height_mm=top_target,
                 stroke_boost_mm=0.05,
-                max_height_mm=8.4,
+                max_height_mm=top_max,
             )
             if top_poly is not None:
-                y_top = -(map_window_mm * 0.5) - 8.6
+                y_top = -half_w - (13.0 if is_max else 8.6)
                 text_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_top))
 
             bot_poly = render_text_polygons(
                 req.bottom_text,
                 sub_font,
                 max_width_mm=max_w,
-                target_height_mm=4.5,
+                target_height_mm=bot_target,
                 stroke_boost_mm=0.06,
-                max_height_mm=6.2,
+                max_height_mm=bot_max,
             )
             if bot_poly is not None:
-                y_bot = -(map_window_mm * 0.5) - 17.6
+                y_bot = -half_w - (28.0 if is_max else 17.6)
                 text_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_bot))
 
             if top_poly is not None and bot_poly is not None:
-                y_div = -(map_window_mm * 0.5) - 13.5
-                rule = box(-14.0, y_div - 0.42, 14.0, y_div + 0.42)
+                if is_max:
+                    y_div = -half_w - 21.0
+                    rule = box(-24.0, y_div - 0.50, 24.0, y_div + 0.50)
+                else:
+                    y_div = -half_w - 13.5
+                    rule = box(-14.0, y_div - 0.42, 14.0, y_div + 0.42)
                 text_polys.append(rule)
         else:
+            top_target, top_max = (9.4, 13.0) if is_max else (6.6, 9.4)
+            bot_target, bot_max = (7.0, 10.6) if is_max else (5.2, 8.2)
             top_poly = render_text_polygons(
                 req.top_text,
                 req.font_key,
                 max_width_mm=max_w,
-                target_height_mm=6.6,
+                target_height_mm=top_target,
                 stroke_boost_mm=0.05,
-                max_height_mm=9.4,
+                max_height_mm=top_max,
             )
             if top_poly is not None:
-                y_top = (map_window_mm * 0.5) + (top_b * 0.5)
+                y_top = half_w + (top_b * 0.5)
                 text_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_top))
 
             bot_poly = render_text_polygons(
                 req.bottom_text,
                 sub_font,
                 max_width_mm=max_w,
-                target_height_mm=5.2,
+                target_height_mm=bot_target,
                 stroke_boost_mm=0.06,
-                max_height_mm=8.2,
+                max_height_mm=bot_max,
             )
             if bot_poly is not None:
-                y_bot = -(map_window_mm * 0.5) - (bottom_b * 0.5)
+                y_bot = -half_w - (bottom_b * 0.5)
                 text_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_bot))
     else:
         y_c, w_rabbet, _, _ = _nfc_front_podium_metrics(
             map_window_mm, bottom_b, req.nfc_diameter_mm
         )
         w_plate = round(w_rabbet - NFC_FRONT_PLATE_CLEARANCE_MM * 2.0, 2)
-        max_w_plate = (w_plate - 24.0) if req.nfc_icon_mark else (w_plate - 10.0)
-        x_icon = w_plate * 0.5 - 6.8
+        if is_max:
+            max_w_plate = (w_plate - 30.0) if req.nfc_icon_mark else (w_plate - 16.0)
+            x_icon = w_plate * 0.5 - 9.0
+        else:
+            max_w_plate = (w_plate - 24.0) if req.nfc_icon_mark else (w_plate - 10.0)
+            x_icon = w_plate * 0.5 - 6.8
 
         if req.frame_style == FrameStyle.GALLERY_MINIMAL:
+            top_target, top_max = (8.6, 11.2) if is_max else (6.4, 8.4)
+            bot_target, bot_max = (5.8, 7.8) if is_max else (4.5, 6.2)
             top_poly = render_text_polygons(
                 req.top_text,
                 req.font_key,
                 max_width_mm=max_w_plate,
-                target_height_mm=6.4,
+                target_height_mm=top_target,
                 stroke_boost_mm=0.05,
-                max_height_mm=8.4,
+                max_height_mm=top_max,
             )
             if top_poly is not None:
-                plate_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_c + 4.4))
+                plate_polys.append(
+                    shapely_translate(top_poly, xoff=0.0, yoff=y_c + (6.4 if is_max else 4.4))
+                )
 
             bot_poly = render_text_polygons(
                 req.bottom_text,
                 sub_font,
                 max_width_mm=max_w_plate,
-                target_height_mm=4.5,
+                target_height_mm=bot_target,
                 stroke_boost_mm=0.06,
-                max_height_mm=6.2,
+                max_height_mm=bot_max,
             )
             if bot_poly is not None:
-                plate_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_c - 4.6))
+                plate_polys.append(
+                    shapely_translate(bot_poly, xoff=0.0, yoff=y_c - (7.2 if is_max else 4.6))
+                )
 
             if top_poly is not None and bot_poly is not None:
-                y_div = y_c - 0.5
-                plate_polys.append(box(-14.0, y_div - 0.42, 14.0, y_div + 0.42))
+                if is_max:
+                    y_div = y_c - 0.8
+                    plate_polys.append(box(-22.0, y_div - 0.45, 22.0, y_div + 0.45))
+                else:
+                    y_div = y_c - 0.5
+                    plate_polys.append(box(-14.0, y_div - 0.42, 14.0, y_div + 0.42))
 
             if req.nfc_icon_mark:
                 plate_polys.append(_nfc_front_icon_2d(x_icon, y_c))
         else:
+            top_target, top_max = (9.4, 13.0) if is_max else (6.6, 9.4)
+            bot_target, bot_max = (7.0, 10.6) if is_max else (5.2, 8.2)
             top_poly = render_text_polygons(
                 req.top_text,
                 req.font_key,
                 max_width_mm=max_w,
-                target_height_mm=6.6,
+                target_height_mm=top_target,
                 stroke_boost_mm=0.05,
-                max_height_mm=9.4,
+                max_height_mm=top_max,
             )
             if top_poly is not None:
-                y_top = (map_window_mm * 0.5) + (top_b * 0.5)
+                y_top = half_w + (top_b * 0.5)
                 text_polys.append(shapely_translate(top_poly, xoff=0.0, yoff=y_top))
 
             bot_poly = render_text_polygons(
                 req.bottom_text,
                 sub_font,
                 max_width_mm=max_w_plate,
-                target_height_mm=5.2,
+                target_height_mm=bot_target,
                 stroke_boost_mm=0.06,
-                max_height_mm=8.2,
+                max_height_mm=bot_max,
             )
             if bot_poly is not None:
                 plate_polys.append(shapely_translate(bot_poly, xoff=0.0, yoff=y_c))
@@ -723,8 +781,9 @@ def _water_wave_pattern(water_geom: Any, half_span: float) -> Optional[Any]:
     if inner_water.is_empty:
         return None
     diag = half_span * 1.6
-    spacing = 2.6
-    rib_half_w = 0.38
+    is_large = half_span >= 80.0
+    spacing = 3.6 if is_large else 2.6
+    rib_half_w = 0.48 if is_large else 0.38
     lines = []
     x = -diag
     while x <= diag:
@@ -740,14 +799,15 @@ def _park_texture_pattern(
     parks_geom: Any, woods_geom: Any, half_span: float
 ) -> Optional[Any]:
     """Generate crisp -45-deg architectural botanical hatch ribs inside woods (or parks if no woods)."""
+    is_large = half_span >= 80.0
     if woods_geom is not None and not woods_geom.is_empty:
         target = woods_geom.buffer(-0.20)
-        spacing = 3.4
-        rib_half_w = 0.325
+        spacing = 4.6 if is_large else 3.4
+        rib_half_w = 0.40 if is_large else 0.325
     elif parks_geom is not None and not parks_geom.is_empty:
         target = parks_geom.buffer(-0.20)
-        spacing = 4.5
-        rib_half_w = 0.275
+        spacing = 5.8 if is_large else 4.5
+        rib_half_w = 0.35 if is_large else 0.275
     else:
         return None
 
@@ -767,7 +827,7 @@ def _park_texture_pattern(
 
 
 def _heart_polygon_2d(width_mm: float) -> Polygon:
-    """Parametric smooth heart curve normalized to width_mm and centered around (0, 0)."""
+    """Parametric smooth heart curve normalized to width_mm and centered on its inscribed core."""
     ts = np.linspace(0.0, 2.0 * math.pi, 160, endpoint=False)
     xs = 16.0 * np.power(np.sin(ts), 3)
     ys = (
@@ -782,8 +842,24 @@ def _heart_polygon_2d(width_mm: float) -> Polygon:
     scale_f = width_mm / cur_w
     poly = shapely_scale(poly, xfact=scale_f, yfact=scale_f, origin=(0.0, 0.0))
     c = poly.centroid
-    poly = shapely_translate(poly, xoff=-c.x, yoff=-c.y)
+    # Shift +0.131*width in Y so (0, 0) sits at the heart's maximum inscribed circle center,
+    # keeping the Dia 3.08 mm socket bore & Dia 3.50 mm entry chamfer fully enclosed with sturdy
+    # printable walls (>= 0.86 mm) and hiding the pedestal across all sizes (10..24 mm).
+    poly = shapely_translate(poly, xoff=-c.x, yoff=-c.y + width_mm * 0.131)
     return poly
+
+
+def _marker_footprint_2d(
+    marker_size_mm: float, marker_style: MarkerStyle, hx: float = 0.0, hy: float = 0.0
+) -> Polygon:
+    """Return 2D marker outer silhouette centered on (hx, hy)."""
+    if marker_style == MarkerStyle.PIN_MINIMAL:
+        shape = Point(0.0, 0.0).buffer(marker_size_mm * 0.44, quad_segs=36)
+    else:
+        shape = _heart_polygon_2d(marker_size_mm)
+    if abs(hx) > 1e-6 or abs(hy) > 1e-6:
+        shape = shapely_translate(shape, xoff=hx, yoff=hy)
+    return shape
 
 
 def _crush_rib_cross_section(hx: float, hy: float) -> Polygon:
@@ -800,10 +876,7 @@ def _crush_rib_cross_section(hx: float, hy: float) -> Polygon:
 
 def _build_marker_pin(marker_size_mm: float, marker_style: MarkerStyle) -> trimesh.Trimesh:
     """Build minimalist marker pin (Z = 0..4.0 mm) with elephant-foot entry chamfer & Dia 3.08 mm bore."""
-    if marker_style == MarkerStyle.PIN_MINIMAL:
-        base_shape = Point(0.0, 0.0).buffer(marker_size_mm * 0.44, quad_segs=36)
-    else:
-        base_shape = _heart_polygon_2d(marker_size_mm)
+    base_shape = _marker_footprint_2d(marker_size_mm, marker_style)
 
     slabs: List[trimesh.Trimesh] = []
 
@@ -972,7 +1045,12 @@ def _assign_ams_slots(
         if hc not in map_slot_by_color and hc not in frame_slot_by_color:
             swaps_hint_parts.append(f"слот {heart_parts[0].extruder_slot} ({FILAMENT_META[hc][0]})")
 
-    if has_marker and not exclude_marker_from_3mf and unique_spools == 5:
+    marker_color_exclusive = bool(
+        heart_parts
+        and heart_parts[0].filament_color not in map_slot_by_color
+        and heart_parts[0].filament_color not in frame_slot_by_color
+    )
+    if has_marker and not exclude_marker_from_3mf and unique_spools == 5 and marker_color_exclusive:
         ams_note = (
             f"AMS Lite ({unique_spools} цв.): печатайте пластинами из .ZIP "
             "(либо скройте метку из .3MF, чтобы уложиться в 4 слота)"
@@ -999,19 +1077,16 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         flange_thickness = round(2.8 + z_shift, 2)
         relief_base_z = flange_thickness
         map_swaps = 3
-        max_ped_h = 5.0 if nfc_under_heart else 6.8
     elif req.map_mode in (MapMode.BLUE_RIVERS, MapMode.EMERALD_RIVERS, MapMode.EMERALD_PARKS):
         z_shift = 1.20 if nfc_under_heart else 0.0
         flange_thickness = round(2.2 + z_shift, 2)
         relief_base_z = flange_thickness
         map_swaps = 2
-        max_ped_h = 5.0 if nfc_under_heart else 7.2
     else:
         z_shift = 1.00 if nfc_under_heart else 0.0
         flange_thickness = round(2.0 + z_shift, 2)
         relief_base_z = flange_thickness
         map_swaps = 1
-        max_ped_h = 5.0 if nfc_under_heart else 7.2
 
     map_tile_mm = req.map_window_mm + FLANGE_WIDTH_MM * 2.0
     backplate_mm = _backplate_width_mm(req.map_window_mm)
@@ -1021,9 +1096,14 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         nfc_front=nfc_front,
         nfc_diameter_mm=req.nfc_diameter_mm,
     )
-    nfc_front_yc_mm = (
-        round(-(req.map_window_mm * 0.5) - (bottom_b * 0.5), 2) if nfc_front else 0.0
-    )
+    if nfc_front:
+        nfc_front_yc_raw, _, nfc_plate_h_mm, _ = _nfc_front_podium_metrics(
+            req.map_window_mm, bottom_b, req.nfc_diameter_mm
+        )
+        nfc_front_yc_mm = round(nfc_front_yc_raw, 2)
+    else:
+        nfc_front_yc_mm = 0.0
+        nfc_plate_h_mm = 0.0
 
     r_pocket = (req.nfc_diameter_mm + NFC_XY_CLEARANCE_MM) * 0.5
     nfc_cx = 0.0
@@ -1140,9 +1220,18 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
 
     # 4. Precompute Relief Footprints BEFORE building Map Base / Masks
     ped_poly = None
+    marker_clearance_poly = None
     if map_2d.heart_xy_mm is not None:
         hx, hy = map_2d.heart_xy_mm
-        ped_poly = Point(hx, hy).buffer(2.7, quad_segs=20)
+        ped_r = min(MARKER_PEDESTAL_RADIUS_MM, max(1.85, req.heart_size_mm * 0.21))
+        ped_poly = Point(hx, hy).buffer(ped_r, quad_segs=24)
+        marker_fp = _marker_footprint_2d(req.heart_size_mm, req.marker_style, hx=hx, hy=hy)
+        marker_clearance_poly = unary_union(
+            [
+                marker_fp.buffer(MARKER_FOOTPRINT_XY_CLEARANCE_MM, quad_segs=16),
+                ped_poly.buffer(0.50, quad_segs=16),
+            ]
+        )
 
     buildings_union = (
         unary_union([poly for poly, _ in map_2d.buildings])
@@ -1419,11 +1508,12 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
 
     else:
         # CLASSIC_BW: 2-color Map Base (Black) with recessed water waves + recessed textured parks
+        # All Z heights strictly quantized to 0.20 mm print layers.
         base_slabs: List[trimesh.Trimesh] = []
         z_bw1 = round(1.2 + z_shift, 2)
-        z_bw_pk = round(1.5 + z_shift, 2)
+        z_bw_pk = round(1.4 + z_shift, 2)
         z_bw_wr = round(1.6 + z_shift, 2)
-        z_bw_pr = round(1.7 + z_shift, 2)
+        z_bw_pr = round(1.6 + z_shift, 2)
         z_bw_top = round(2.0 + z_shift, 2)
         if map_2d.water is not None or map_2d.parks is not None:
             base_slabs.extend(_make_base_plate(z_bw1))
@@ -1476,16 +1566,18 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
     # 6. Map Relief (White: Buildings + Roads/Alleys + Marker Pedestal & Crush-Rib Peg)
     relief_meshes: List[trimesh.Trimesh] = []
     occupied_union = None
-    pedestal_top_z = relief_base_z + 3.2
+    pedestal_top_z = round(relief_base_z + MARKER_PEDESTAL_MIN_H_MM, 2)
     peg_mesh: Optional[trimesh.Trimesh] = None
 
     if map_2d.heart_xy_mm is not None and ped_poly is not None:
         hx, hy = map_2d.heart_xy_mm
-        max_under_h = 3.2
+        check_zone = marker_clearance_poly if marker_clearance_poly is not None else ped_poly
+        max_under_h = MARKER_PEDESTAL_MIN_H_MM
         for b_poly, b_h in map_2d.buildings:
-            if b_poly.intersects(ped_poly):
-                max_under_h = max(max_under_h, b_h + 0.6)
-        max_under_h = min(max_under_h, max_ped_h)
+            if b_poly.intersects(check_zone):
+                max_under_h = max(max_under_h, b_h + MARKER_ROOF_CLEARANCE_MM)
+        # Quantize upward to 0.20 mm layer step; NEVER clamp below any building under the marker!
+        max_under_h = round(math.ceil((max_under_h - 1e-6) / LAYER_H) * LAYER_H, 2)
         pedestal_top_z = round(relief_base_z + max_under_h, 2)
         m_ped = extrude_shapely(ped_poly, relief_base_z, pedestal_top_z)
         if m_ped is not None:
@@ -1601,7 +1693,9 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
     plate_swaps = (
         1 if (nfc_plate_text_mesh is not None and req.text_color != req.frame_color) else 0
     )
-    ams_swaps = frame_swaps + plate_swaps + map_swaps
+    actual_map_parts = [p for p in parts if p.assembly == "map"]
+    actual_map_swaps = max(0, len(actual_map_parts) - 1)
+    ams_swaps = frame_swaps + plate_swaps + actual_map_swaps
     purge_g = round(ams_swaps * 0.55, 1)
     total_weight_g = round(total_weight_g + purge_g, 1)
     estimated_time_min = int(round(total_weight_g * 1.15 + 15 + ams_swaps * 2))
@@ -1648,6 +1742,7 @@ def build_all_meshes(req: GenerateRequest, map_2d: ProcessedMap2D) -> BuildBundl
         nfc_diameter_mm=req.nfc_diameter_mm,
         nfc_icon_mark=req.nfc_icon_mark,
         nfc_front_yc_mm=nfc_front_yc_mm,
+        nfc_plate_h_mm=nfc_plate_h_mm,
         nfc_cx_mm=nfc_cx,
         nfc_cy_mm=nfc_cy,
         nfc_ghost_z_mm=nfc_ghost_z_mm,
